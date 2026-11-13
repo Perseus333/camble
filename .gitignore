@@ -1,2 +1,6 @@
 # Training data
 *.csv
+
+# Python stuff
+.venv/
+__pycache__
