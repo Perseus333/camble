@@ -1,11 +1,10 @@
 import csv
-import math
 import operator
 import random
 
 import tokenizer
 
-MAX_EXPONENT = 9  # Eventually move to a common cfg file
+MAX_EXPONENT = 6  # Eventually move to a common cfg file
 
 
 def sample_magnitude(lo_exp, hi_exp):

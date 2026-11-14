@@ -1,3 +1,6 @@
+import random
+
+import numpy
 import torch
 from torch import nn
 from torch.utils.data import DataLoader
@@ -20,13 +23,16 @@ TESTING_FILENAME = "testing_data.csv"
 DATASET_SIZE = 100_000
 TESTING_PERCENTAGE = 20  # %
 EPOCH_COUNT = 50
-LEARNING_RATE = 0.0025  # typ. for Adam ~ 0.001
+LEARNING_RATE = 0.001  # typ. for Adam ~ 0.001
 BATCH_SIZE = 256
-HIDDEN_LAYERS = (50, 50, 50)
+HIDDEN_LAYERS = (64, 64, 64)
 
 
 def train(model, loader, loss_function, stats):
     optimizer = torch.optim.Adam(model.parameters(), lr=LEARNING_RATE)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=EPOCH_COUNT, eta_min=1e-5
+    )
     model.train()
     for epoch in range(EPOCH_COUNT):
         total_loss = 0.0
@@ -42,10 +48,16 @@ def train(model, loader, loss_function, stats):
             optimizer.step()
             total_loss = total_loss + loss.item() * len(inputs)
         average_loss = total_loss / len(loader.dataset)
-        print(f"epoch {epoch:3d}  loss {average_loss:.6f}")
+        current_lr = optimizer.param_groups[0]["lr"]
+        print(f"epoch {epoch:3d}  loss {average_loss:.6f}  lr {current_lr:.6f}")
+        scheduler.step()
 
 
 def main():
+    torch.manual_seed(42)
+    numpy.random.seed(42)
+    random.seed(42)
+
     tokens_per_number = tokenizer.TOKENS_PER_NUMBER
     input_size = 2 * tokens_per_number + tokenizer.NUM_OPERATORS  # 3+4+3 = 10
     output_size = tokens_per_number  # 3
@@ -73,9 +85,17 @@ def main():
     train(model, training_loader, loss_function, stats)
 
     predictions, targets = evaluate(model, evaluation_loader, DEVICE, stats)
+    print("\n--- TEST SET ---")
     sign_confusion(predictions, targets)
     error_report(testing_dataset, predictions, targets)
     division_diagnostics(testing_dataset, predictions, targets)
+
+    train_eval_loader = DataLoader(
+        training_dataset, batch_size=BATCH_SIZE, shuffle=False
+    )
+    train_predictions, train_targets = evaluate(model, train_eval_loader, DEVICE, stats)
+    print("\n--- TRAINING SET ---")
+    error_report(training_dataset, train_predictions, train_targets)
 
     print("\n=== sample predictions ===")
     for index in range(10):
