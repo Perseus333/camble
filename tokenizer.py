@@ -1,12 +1,10 @@
 import operator
-
 from decimal import ROUND_HALF_UP, Context, Decimal
-
 
 OPERATORS = [operator.add, operator.sub, operator.mul, operator.truediv]
 OPERATOR_SYMBOLS = ["+", "-", "*", "/"]
 NUM_OPERATORS = len(OPERATORS)
-MANTISSA_PRECISION = 3
+MANTISSA_PRECISION = 2
 
 
 def tokenize_num(num):
