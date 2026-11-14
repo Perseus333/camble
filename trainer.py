@@ -2,16 +2,20 @@ import torch
 from torch import nn
 from torch.utils.data import DataLoader
 
+import dataset_gen
 import tokenizer
 from model import ArithmeticDataset, CalculatorMLP
 
 DEVICE = "cpu"
-DATASET_FILENAME = "training_data.csv"
-EPOCH_COUNT = 1
+TRAINING_FILENAME = "training_data.csv"
+TESTING_FILENAME = "testing_data.csv"
+DATASET_SIZE = 100_000
+TESTING_PERCENTAGE = 20  # %
+EPOCH_COUNT = 50
 LEARNING_RATE = 0.0025  # typ. for Adam ~ 0.001
 BATCH_SIZE = 256
 ALLOWED_ERROR = 5e-2  # 5%
-HIDDEN_LAYERS = (56, 56)
+HIDDEN_LAYERS = (50, 50)
 
 
 def train(model, loader, loss_function):
@@ -104,21 +108,31 @@ def main():
     input_size = 2 * tokens_per_number + tokenizer.NUM_OPERATORS  # 5+4+5 = 14
     output_size = tokens_per_number  # 5
 
-    dataset = ArithmeticDataset(DATASET_FILENAME, input_size, output_size)
-    training_loader = DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=True)
-    evaluation_loader = DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=False)
+    TRAINING_SIZE = int(DATASET_SIZE * (1 - (TESTING_PERCENTAGE / 100)))
+    TESTING_SIZE = int(DATASET_SIZE * (TESTING_PERCENTAGE / 100))
+
+    dataset_gen.create_dataset(TRAINING_FILENAME, TRAINING_SIZE)
+    dataset_gen.create_dataset(TESTING_FILENAME, TESTING_SIZE)
+
+    training_dataset = ArithmeticDataset(TRAINING_FILENAME, input_size, output_size)
+    training_loader = DataLoader(training_dataset, batch_size=BATCH_SIZE, shuffle=True)
+
+    testing_dataset = ArithmeticDataset(TESTING_FILENAME, input_size, output_size)
+    evaluation_loader = DataLoader(
+        testing_dataset, batch_size=BATCH_SIZE, shuffle=False
+    )
 
     model = CalculatorMLP(input_size, output_size, HIDDEN_LAYERS).to(DEVICE)
     loss_function = nn.MSELoss()
 
     train(model, training_loader, loss_function)
 
-    predictions, targets = evaluate(model, evaluation_loader)  # order now matches ds
+    predictions, targets = evaluate(model, evaluation_loader)
 
     print("\n=== sample predictions ===")
-    for index in range(min(10, len(dataset))):
-        input_vector, target_vector = dataset[index]
-        print(describe(input_vector, predictions[index], target_vector))
+    for index in range(10):
+        input_vector, _ = testing_dataset[index]
+        print(describe(input_vector, predictions[index], targets[index]))
 
 
 if __name__ == "__main__":

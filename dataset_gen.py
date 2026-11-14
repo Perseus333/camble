@@ -4,10 +4,7 @@ import random
 
 import tokenizer
 
-
-ENTRY_COUNT = 100_000
-MAX_EXPONENT = 3
-CSV_FILENAME = "training_data.csv"
+MAX_EXPONENT = 3  # Eventually move to a common cfg file
 
 
 def create_entry():
@@ -35,12 +32,12 @@ def create_entry():
     return tokens
 
 
-def main():
-    with open(CSV_FILENAME, "w", newline="") as file:
+def create_dataset(csv_filename, entry_count):
+    with open(csv_filename, "w", newline="") as file:
         writer = csv.writer(file)
-        for _ in range(ENTRY_COUNT):
+        for _ in range(entry_count):
             writer.writerow(create_entry())
 
 
 if __name__ == "__main__":
-    main()
+    create_dataset(csv_filename="training_data.csv", entry_count=100_000)
