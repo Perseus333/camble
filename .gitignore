@@ -1,5 +1,10 @@
 # Training data
 *.csv
+*.jsonl
+!sweep_results.csv
+
+# Analysis
+analysis
 
 # Python stuff
 .venv/

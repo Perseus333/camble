@@ -1,13 +1,12 @@
 """Evaluation and reporting for the calculator model."""
 
-import math
-
 import torch
 
 import helpers
 import tokenizer
 
 ALLOWED_ERROR = 5e-2  # 5%
+LOG_CLIP = 30.0  # safely above any real log10 value for ±1e9 inputs
 
 
 def evaluate(model, loader, device, stats):
@@ -24,6 +23,129 @@ def evaluate(model, loader, device, stats):
     return predictions, torch.cat(all_targets)
 
 
+def _regress_coefficients(log_a, log_b, log_pred):
+    """log_pred ~ intercept + a*log_a + b*log_b. Returns (int, a, b) or NaNs."""
+    if len(log_pred) < 10:
+        return float("nan"), float("nan"), float("nan")
+    X = torch.tensor([[1.0, a, b] for a, b in zip(log_a, log_b)], dtype=torch.float32)
+    y = torch.tensor(log_pred, dtype=torch.float32).unsqueeze(1)
+    try:
+        coeffs = torch.linalg.lstsq(X, y).solution.flatten().tolist()
+        return coeffs[0], coeffs[1], coeffs[2]
+    except Exception:
+        return float("nan"), float("nan"), float("nan")
+
+
+def compute_metrics(dataset, predictions, targets, tolerance=ALLOWED_ERROR):
+    """Return a dict of all evaluation metrics. Call print_metrics to display."""
+    rel_errors = []
+    quantization_errors = []
+    per_operator = {sym: [0, 0] for sym in tokenizer.OPERATOR_SYMBOLS}
+    op_logs = {sym: {"a": [], "b": [], "p": []} for sym in tokenizer.OPERATOR_SYMBOLS}
+
+    sign_correct = 0
+    sign_total = 0
+    pos_to_neg = 0
+    neg_to_pos = 0
+    zero_targets = 0
+    zero_hits = 0
+
+    for index in range(len(dataset)):
+        input_vector, _ = dataset[index]
+        pred_tokens = helpers.tokens_from_vector(predictions[index])
+        targ_tokens = helpers.tokens_from_vector(targets[index])
+
+        pred_number = tokenizer.detokenize_num(pred_tokens)
+        targ_number = tokenizer.detokenize_num(targ_tokens)
+
+        first_tokens, op_idx, second_tokens = helpers.split_input(input_vector)
+        sym = tokenizer.OPERATOR_SYMBOLS[op_idx]
+        true_number = helpers.exact_result(input_vector)
+
+        # Sign confusion (zeros in target excluded from sign accuracy)
+        if targ_tokens[1] == 1:
+            zero_targets += 1
+            zero_hits += int(pred_number == 0)
+        else:
+            sign_total += 1
+            pred_sign = round(pred_tokens[0])
+            targ_sign = round(targ_tokens[0])
+            if pred_sign == targ_sign:
+                sign_correct += 1
+            elif targ_sign == 1 and pred_sign == 0:
+                pos_to_neg += 1
+            else:
+                neg_to_pos += 1
+
+        if true_number == 0:
+            continue
+
+        error = abs(pred_number - true_number) / abs(true_number)
+        rel_errors.append(error)
+        quantization_errors.append(abs(targ_number - true_number) / abs(true_number))
+        per_operator[sym][1] += 1
+        per_operator[sym][0] += int(error < tolerance)
+
+        # Log-linear coefficients per operator (skip zero targets)
+        if targ_tokens[1] == 0:
+            op_logs[sym]["a"].append(float(first_tokens[2]))
+            op_logs[sym]["b"].append(float(second_tokens[2]))
+            op_logs[sym]["p"].append(
+                max(-LOG_CLIP, min(LOG_CLIP, float(pred_tokens[2])))
+            )
+
+    n = max(len(rel_errors), 1)
+    metrics = {
+        "n": len(rel_errors),
+        "within5": sum(1 for e in rel_errors if e < tolerance) / n,
+        "mean": sum(rel_errors) / n,
+        "median": helpers.percentile(rel_errors, 0.50) if rel_errors else 0.0,
+        "p90": helpers.percentile(rel_errors, 0.90) if rel_errors else 0.0,
+        "p99": helpers.percentile(rel_errors, 0.99) if rel_errors else 0.0,
+        "quantization_max": max(quantization_errors) if quantization_errors else 0.0,
+        "zeros_target": zero_targets,
+        "zero_hits": zero_hits,
+        "sign_accuracy": sign_correct / max(sign_total, 1),
+        "pos_to_neg": pos_to_neg,
+        "neg_to_pos": neg_to_pos,
+    }
+
+    for sym, (within, total) in per_operator.items():
+        metrics[f"op_{sym}"] = within / max(total, 1)
+
+    for sym, data in op_logs.items():
+        c_int, c_a, c_b = _regress_coefficients(data["a"], data["b"], data["p"])
+        metrics[f"coef_{sym}_int"] = c_int
+        metrics[f"coef_{sym}_a"] = c_a
+        metrics[f"coef_{sym}_b"] = c_b
+
+    return metrics
+
+
+def print_metrics(metrics, label="test"):
+    print(f"\n=== {label} metrics (n={metrics['n']}) ===")
+    print(f"  within5          {metrics['within5']:6.1%}")
+    print(f"  mean             {metrics['mean']:7.4f}")
+    print(f"  median           {metrics['median']:7.4f}")
+    print(f"  p90              {metrics['p90']:7.4f}")
+    print(f"  p99              {metrics['p99']:7.4f}")
+    print(f"  quantization_max {metrics['quantization_max']:7.4f}")
+    print(f"  sign_accuracy    {metrics['sign_accuracy']:6.2%}")
+    print(
+        f"  zeros in target  {metrics['zeros_target']}  "
+        f"(predicted exactly zero: {metrics['zero_hits']})"
+    )
+    print("  per operator (within5):")
+    for sym in tokenizer.OPERATOR_SYMBOLS:
+        print(f"    {sym}  {metrics.get(f'op_{sym}', 0):6.1%}")
+    print("  coefficients (target for + and *: a,b near +1;  for - and /: a~+1, b~-1):")
+    for sym in tokenizer.OPERATOR_SYMBOLS:
+        c_int = metrics.get(f"coef_{sym}_int", float("nan"))
+        c_a = metrics.get(f"coef_{sym}_a", float("nan"))
+        c_b = metrics.get(f"coef_{sym}_b", float("nan"))
+        print(f"    {sym}  int={c_int:+.4f}  a={c_a:+.4f}  b={c_b:+.4f}")
+
+
 def describe(input_vector, predicted_vector, target_vector):
     first_tokens, operator_index, second_tokens = helpers.split_input(input_vector)
 
@@ -37,207 +159,13 @@ def describe(input_vector, predicted_vector, target_vector):
     target_tokens = helpers.tokens_from_vector(target_vector)
     target_number = tokenizer.detokenize_num(target_tokens)
 
-    error = abs((predicted_number - target_number) / target_number)
+    if target_number != 0:
+        error = abs((predicted_number - target_number) / target_number)
+    else:
+        error = abs(predicted_number)
     result_status = "correct" if error < ALLOWED_ERROR else "wrong"
 
     return (
         f"{first_number:g} {operator_symbol} {second_number:g} \t= {target_number:g}"
         f"\t\tpredicted={predicted_number:g}\t{result_status}\t(err: {error:.2f})"
     )
-
-
-def sign_confusion(predictions, targets):
-    agree_pos = agree_neg = pos_to_neg = neg_to_pos = 0
-    zeros = 0
-    raw_sign_true_pos = []
-    raw_sign_true_neg = []
-
-    for predicted_vector, target_vector in zip(predictions, targets):
-        predicted_tokens = helpers.tokens_from_vector(predicted_vector)
-        target_tokens = helpers.tokens_from_vector(target_vector)
-
-        predicted_sign = predicted_tokens[0]
-        target_sign = target_tokens[0]
-        target_is_zero = target_tokens[1]
-
-        if target_is_zero == 1:
-            zeros += 1
-            continue
-
-        if target_sign == 1:
-            raw_sign_true_pos.append(float(predicted_vector[0]))
-            if predicted_sign == 1:
-                agree_pos += 1
-            else:
-                pos_to_neg += 1
-        else:
-            raw_sign_true_neg.append(float(predicted_vector[0]))
-            if predicted_sign == 0:
-                agree_neg += 1
-            else:
-                neg_to_pos += 1
-
-    print("\n=== sign confusion (zeros excluded) ===")
-    print("              pred +      pred -")
-    print(f"  true +   {agree_pos:8d}   {pos_to_neg:8d}   <- bucket A")
-    print(f"  true -   {neg_to_pos:8d}   {agree_neg:8d}   <- bucket B")
-    print(f"  zeros excluded: {zeros}")
-    print(f"  A/B ratio       : {pos_to_neg / max(neg_to_pos, 1):.2f}")
-    if raw_sign_true_pos:
-        print(
-            f"  mean raw sign out | true + : "
-            f"{sum(raw_sign_true_pos) / len(raw_sign_true_pos):.3f}"
-        )
-    if raw_sign_true_neg:
-        print(
-            f"  mean raw sign out | true - : "
-            f"{sum(raw_sign_true_neg) / len(raw_sign_true_neg):.3f}"
-        )
-
-
-def error_report(dataset, predictions, targets, tolerance=ALLOWED_ERROR):
-    vs_target = []
-    vs_true = []
-    quantization = []
-    per_operator = {symbol: [0, 0] for symbol in tokenizer.OPERATOR_SYMBOLS}
-    zero_targets = 0
-    zero_hits = 0
-
-    for index in range(len(dataset)):
-        input_vector, _ = dataset[index]
-        predicted_number = tokenizer.detokenize_num(
-            helpers.tokens_from_vector(predictions[index])
-        )
-        target_number = tokenizer.detokenize_num(
-            helpers.tokens_from_vector(targets[index])
-        )
-
-        _, operator_index, _ = helpers.split_input(input_vector)
-        symbol = tokenizer.OPERATOR_SYMBOLS[operator_index]
-        true_number = helpers.exact_result(input_vector)
-
-        if target_number == 0:
-            zero_targets += 1
-            zero_hits += int(predicted_number == 0)
-        else:
-            vs_target.append(abs(predicted_number - target_number) / abs(target_number))
-
-        if true_number == 0:
-            continue
-        error = abs(predicted_number - true_number) / abs(true_number)
-        vs_true.append(error)
-        quantization.append(abs(target_number - true_number) / abs(true_number))
-        per_operator[symbol][1] += 1
-        per_operator[symbol][0] += int(error < tolerance)
-
-    def summarize(name, values):
-        if not values:
-            return
-        within = sum(1 for value in values if value < tolerance) / len(values)
-        print(
-            f"{name:14s} mean {sum(values) / len(values):7.3f}  "
-            f"median {helpers.percentile(values, 0.50):7.3f}  "
-            f"p90 {helpers.percentile(values, 0.90):7.3f}  "
-            f"p99 {helpers.percentile(values, 0.99):7.3f}  "
-            f"within {tolerance:.0%}: {within:6.1%}"
-        )
-
-    print(f"\n=== error report (tolerance {tolerance:.0%}, n={len(vs_true)}) ===")
-    summarize("vs target", vs_target)
-    summarize("vs true", vs_true)
-    print(
-        f"{'quantization':14s} mean {sum(quantization) / len(quantization):7.3f}  "
-        f"max {max(quantization):7.3f}   <- error baked in by rounding the target"
-    )
-    print(f"zeros in target: {zero_targets}  (predicted exactly zero: {zero_hits})")
-    print("\nper operator (vs true, within tolerance):")
-    for symbol, (within, total) in per_operator.items():
-        if total:
-            print(f"  {symbol}  {within:6d}/{total:6d}  {within / total:6.1%}")
-
-
-def division_diagnostics(dataset, predictions, targets):
-    """Three diagnostic tests for division rows only.
-
-    Test 1 (bias): mean(log_pred - log_true). Positive => systematic overprediction.
-    Test 2 (linearity): regress log_pred ~ intercept + a*log_a + b*log_b.
-                       Target: ~ 0 + 1*log_a - 1*log_b (since log(a/b) = log a - log b).
-    Test 3 (coverage): within-5% per |log_true| bucket. Tells you whether errors
-                       live in the dense middle (near 1) or the sparse tails.
-    """
-    log_a_list = []
-    log_b_list = []
-    log_pred_list = []
-    log_true_list = []
-    rel_err_list = []
-
-    for index in range(len(dataset)):
-        input_vector, _ = dataset[index]
-        first_tokens, operator_index, second_tokens = helpers.split_input(input_vector)
-
-        if tokenizer.OPERATOR_SYMBOLS[operator_index] != "/":
-            continue
-
-        target_tokens = helpers.tokens_from_vector(targets[index])
-        if target_tokens[1] == 1:  # true result is zero
-            continue
-
-        true_number = helpers.exact_result(input_vector)
-        if true_number == 0:
-            continue
-
-        log_a = float(first_tokens[2])
-        log_b = float(second_tokens[2])
-        log_true = math.log10(abs(true_number))
-        log_pred = max(-10.0, min(10.0, float(predictions[index][2])))
-
-        rel_err = abs(10 ** (log_pred - log_true) - 1)
-
-        log_a_list.append(log_a)
-        log_b_list.append(log_b)
-        log_pred_list.append(log_pred)
-        log_true_list.append(log_true)
-        rel_err_list.append(rel_err)
-
-    n = len(log_pred_list)
-    if n == 0:
-        print("\n=== division diagnostics: no rows ===")
-        return
-
-    within_5 = sum(1 for e in rel_err_list if e < 0.05) / n
-    print(f"\n=== division diagnostics (n={n}) ===")
-    print(
-        f"  division within 5%: {within_5:.1%}, "
-        f"median rel-err: {helpers.percentile(rel_err_list, 0.50):.3f}"
-    )
-
-    # Test 1: bias
-    residuals = [p - t for p, t in zip(log_pred_list, log_true_list)]
-    mean_residual = sum(residuals) / n
-    print(f"Test 1 - bias: mean(log_pred - log_true) = {mean_residual:+.4f}")
-    print("  (positive => systematic overprediction; target: near 0)")
-
-    # Test 2: linearity regression log_pred ~ intercept + a*log_a + b*log_b
-    X = torch.tensor([[1.0, a, b] for a, b in zip(log_a_list, log_b_list)])
-    y = torch.tensor(log_pred_list).unsqueeze(1)
-    coeffs = torch.linalg.lstsq(X, y).solution.flatten().tolist()
-    intercept, coef_a, coef_b = coeffs
-    print(
-        f"Test 2 - linearity: log_pred ~ {intercept:+.4f} "
-        f"+ {coef_a:+.4f}*log_a + {coef_b:+.4f}*log_b"
-    )
-    print("  (target: ~ 0.0000 + 1.0000*log_a - 1.0000*log_b)")
-
-    # Test 3: bucket by |log_true|
-    buckets = [(0.0, 0.1), (0.1, 0.5), (0.5, 1.0), (1.0, float("inf"))]
-    print("Test 3 - where errors live (within 5% per |log_true| bucket):")
-    for lo, hi in buckets:
-        indices = [i for i, t in enumerate(log_true_list) if lo <= abs(t) < hi]
-        if not indices:
-            continue
-        within = sum(1 for i in indices if rel_err_list[i] < 0.05)
-        hi_label = "inf" if hi == float("inf") else f"{hi:.1f}"
-        print(
-            f"  |log_true| in [{lo:.1f}, {hi_label}): "
-            f"{within:4d}/{len(indices):4d} = {within / len(indices):6.1%}"
-        )
