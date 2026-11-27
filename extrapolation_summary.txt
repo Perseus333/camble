@@ -1,0 +1,57 @@
+EXTRAPOLATION SWEEP - 64x64x64 neural calculator
+======================================================================
+checkpoint     : calculator_model.pt
+architecture   : [64, 64, 64]
+trained on     : operands in [1e-5, 1e5]
+window width   : 10 decades (same as training, slid outward)
+rows per window: 2000 per operator
+
+within5 = fraction within 5% relative error, near-cancellation draws
+          (kappa > 100, +/- only) excluded so difficulty is constant
+
+          operands |          + |          - |          * |          /
+----------------------------------------------------------------------
+         1e-5..1e5 |      0.993 |      0.992 |      1.000 |      1.000   <- training
+         1e-4..1e6 |      0.897 |      0.923 |      0.999 |      0.985
+         1e-3..1e7 |      0.770 |      0.731 |      0.985 |      0.916
+         1e-2..1e8 |      0.576 |      0.557 |      0.935 |      0.774
+         1e-1..1e9 |      0.420 |      0.431 |      0.854 |      0.627
+         1e0..1e10 |      0.302 |      0.307 |      0.752 |      0.446
+         1e1..1e11 |      0.184 |      0.208 |      0.651 |      0.309
+         1e3..1e13 |      0.057 |      0.056 |      0.450 |      0.106
+         1e5..1e15 |      0.002 |      0.001 |      0.368 |      0.000
+         1e7..1e17 |      0.000 |      0.000 |      0.072 |      0.000
+        1e10..1e20 |      0.000 |      0.000 |        n/a |      0.000
+        1e13..1e23 |      0.000 |      0.000 |        n/a |      0.000
+        1e17..1e27 |      0.000 |      0.000 |        n/a |      0.000
+        1e21..1e31 |        n/a |        n/a |        n/a |      0.000
+        1e25..1e35 |        n/a |        n/a |        n/a |      0.000
+
+MEAN RELATIVE ERROR (uncapped)
+----------------------------------------------------------------------
+         1e-5..1e5 |   4.79e-03 |   4.93e-03 |   1.69e-03 |   1.31e-03
+         1e-4..1e6 |   2.93e-02 |   2.83e-02 |   2.59e-03 |   5.81e-03
+         1e-3..1e7 |   1.80e-01 |   2.13e-01 |   5.67e-03 |   4.50e-02
+         1e-2..1e8 |   1.04e+00 |   9.49e-01 |   1.18e-02 |   3.10e-01
+         1e-1..1e9 |   9.77e+00 |   5.84e+00 |   2.08e-02 |   4.13e+00
+         1e0..1e10 |   4.90e+01 |   3.34e+01 |   5.45e-02 |   2.29e+02
+         1e1..1e11 |   4.98e+02 |   4.70e+02 |   7.25e-02 |   1.69e+04
+         1e3..1e13 |   4.41e+04 |   3.61e+04 |   1.61e-01 |   7.50e+07
+         1e5..1e15 |   5.89e+06 |   2.07e+06 |   1.96e-01 |   3.03e+11
+         1e7..1e17 |   4.12e+08 |   5.69e+08 |   2.35e-01 |   1.15e+15
+        1e10..1e20 |   1.93e+10 |   1.21e+10 |        n/a |   4.31e+20
+        1e13..1e23 |   1.90e+10 |   1.01e+10 |        n/a |   2.99e+26
+        1e17..1e27 |   8.35e+11 |   4.53e+11 |        n/a |   1.87e+32
+        1e21..1e31 |        n/a |        n/a |        n/a |   1.78e+37
+        1e25..1e35 |        n/a |        n/a |        n/a |   3.17e+37
+
+BOUNDARY - highest operand exponent at which within5 >= 0.5
+--------------------------------------------------------
+  '+' : 1e-2
+  '-' : 1e-2
+  '*' : 1e1
+  '/' : 1e-1
+
+n/a means no evaluable draws: every sample either landed outside
+1e-18 < |result| < 1e18 (the filter dataset_gen applies) or was a
+near-cancellation case excluded above.

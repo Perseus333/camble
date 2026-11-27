@@ -5,20 +5,28 @@ OPERATORS = [operator.add, operator.sub, operator.mul, operator.truediv]
 OPERATOR_SYMBOLS = ["+", "-", "*", "/"]
 NUM_OPERATORS = len(OPERATORS)
 
-# Number representation: [sign (0/1), is_zero (0/1), log10|value|]
-TOKENS_PER_NUMBER = 3
+# Number representation: [sign, log10|value|]
+# Sign: +1 for positive, -1 for negative, 0 for zero.
+# log10|value| is meaningless for zero; by convention it is 0.0 (log10(1)).
+TOKENS_PER_NUMBER = 2
+
+# Value of the sign neuron that means "the number is exactly zero".
+# It sits halfway between the two finite signs, so rounding a model output
+# (+1 for positive, -1 for negative) never lands on it.
+ZERO_SIGN = 0.0
 
 
 def tokenize_num(num):
     # Tokenizes the number as follows:
-    # Number -5678 would be tokenized as: [0, 0, 3.752...]
-    # Sign (0: negative, 1: positive); is_zero (0: nonzero, 1: zero);
-    # log10 of the absolute value
+    # Number -5678 would be tokenized as: [-1, 3.752...]
+    #     5678                              [+1, 3.752...]
+    #        0                              [ 0, 0.0]
+    # Sign (0: zero, +1: positive, -1: negative); log10 of the absolute value.
     if num == 0:
-        return [1, 1, 0.0]
-    sign = 1 if num > 0 else 0
+        return [ZERO_SIGN, 0.0]
+    sign = 1 if num > 0 else -1
     log10_val = math.log10(abs(num))
-    return [sign, 0, log10_val]
+    return [sign, log10_val]
 
 
 def tokenize_operator(operator_index):
@@ -28,9 +36,8 @@ def tokenize_operator(operator_index):
 
 
 def detokenize_num(tokens):
-    is_zero = round(tokens[1]) == 1
-    if is_zero:
+    sign = tokens[0]
+    if sign == 0:
         return 0
-    sign = 1 if round(tokens[0]) == 1 else -1
-    log10_val = tokens[2]
+    log10_val = tokens[1]
     return sign * (10**log10_val)

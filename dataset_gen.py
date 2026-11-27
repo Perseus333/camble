@@ -37,11 +37,18 @@ def create_entry():
     return tokens
 
 
-def create_dataset(csv_filename, entry_count):
+def create_dataset(csv_filename, entry_count, progress=False):
+    # progress: print a line every 10% so a 1M-row generation does not look hung.
+    step = max(1, entry_count // 10) if progress else 0
     with open(csv_filename, "w", newline="") as file:
         writer = csv.writer(file)
-        for _ in range(entry_count):
+        for index in range(entry_count):
             writer.writerow(create_entry())
+            if step and (index + 1) % step == 0:
+                print(
+                    f"  {csv_filename}: {index + 1:,}/{entry_count:,} rows",
+                    flush=True,
+                )
 
 
 if __name__ == "__main__":

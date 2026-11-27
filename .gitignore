@@ -9,3 +9,7 @@ analysis
 # Python stuff
 .venv/
 __pycache__
+
+*.pt
+
+*.verify/

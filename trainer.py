@@ -17,12 +17,12 @@ from model import ArithmeticDataset, CalculatorMLP, compute_stats
 DEVICE = "cpu"
 TRAINING_FILENAME = "training_data.csv"
 TESTING_FILENAME = "testing_data.csv"
-DATASET_SIZE = 100_000
+DATASET_SIZE = 700_000
 TESTING_PERCENTAGE = 20
 EPOCH_COUNT = 50
 LEARNING_RATE = 1e-3
-BATCH_SIZE = 256
-HIDDEN_LAYERS = (128, 128, 128)
+BATCH_SIZE = 64
+HIDDEN_LAYERS = (32, 32, 32)
 SEED = 42
 
 
