@@ -1,54 +1,42 @@
-# Epic Calculator
+# Camble
 
-A small PyTorch MLP that *approximates* arithmetic (`+ − × ÷`) on pairs of real
-numbers. Given `(a, op, b)` it predicts the result; operands are sampled
-log-uniformly, so results can be far larger or smaller than the inputs.
+>The ultimate calculator gamble
+> Gets answer right 99% of the time, within 5% error (technically usable in most school exams\*)
 
-```
-run/      executable code (flat — modules import each other by bare name)
-tests/    tests — offline, CPU-only
-results/  summaries and analysis (paid for; regenerate detail by re-running)
-data/     bulk CSVs and caches (untracked, regenerable, delete freely)
-```
+## Background
+It's a small multi-layer perceptron (MLP) that approximates simple arithmetic (+ − × ÷) two numbers at a time. (Zero non-representable)
+It does so by tokenizing the numbers into their $`log_{10}`$ value and the sign as a binary value. This enables it to calculate very large numbers (positive or negative) to a high degree of relative accuracy.
 
-## Use
+## Running
 
-```bash
-pip install torch numpy pandas scipy matplotlib
+All relevant files for you to run are directly in `/run`. You can train the model with:
 
-python run/train.py [--device cuda] [--selftest]  # train -> results/
-python run/calculator.py "5 * 78"                 # run the model
-python run/calculator.py --demo
-python run/calculator.py --test                   # accuracy on the held-out set
-python run/sweep.py --help                        # hyperparameter sweep
-python tests/run_tests.py                         # all tests
+```sh
+python run/train.py
 ```
 
-All paths are anchored at the repo root, so commands work from any directory.
-`data/train_fixed.csv` (160k rows) and `test_fixed.csv` (20k rows) are the frozen
-±5-decade reference set the KS test compares against — keep them. They were
-migrated from 13 to 10 columns by dropping the three `is_zero` columns, which
-were 0 on every row: the surviving values are unchanged.
+And then run the model with
+```sh
+python run/calculator.py
+```
 
-## Number encoding
+## Findings
 
-Numbers are encoded with **2 tokens**, `[sign, log10|value|]`: `sign` is 1 for
-positive and 0 for negative, and `log10|value|` carries the magnitude. A row is
-10 columns: `[A(2), op one-hot(4), B(2), result(2)]`, so the model input is 8
-wide and the output head is 2 wide.
+After running the hyperparameter sweep (`run/sweep.py`) on a laptop CPU for about a day the following was found, and the optimal values are the default ones in the `run/train.py` file. The full results can be found in `results/`:
 
-**Zero is not representable.** `log10(0)` is undefined, so there is no token
-for it: `tokenize_num(0)` yields `[1, -inf]`, and a log at or below
-`tokenizer.LOG10_MIN` decodes back to exactly zero. Everything that would
-produce a zero refuses instead — `dataset_gen` redraws rows whose result is not
-strictly inside `1e-18 < |result| < 1e18`, the samplers raise rather than
-encode one, and `calculator.py` rejects a zero operand, a divisor of zero, and
-an exact result of zero. A model output at the bottom of the log range decodes
-to zero and is scored as a miss, not as a class.
+- The highest indicator of the loss function is the step amount. 
+- Batch size does not matter much for batches of size 64-512
+- Epoch matters insofar as it adds more steps amount
+- No overfitting has been found for the models sizes that I have tested (up to 512^6 internal layers) for dataset sizes larger than 1e5.
+- The sine-based learning-rate reduction has been found to be more effective than fixed rate as that would either waste batches at the start if too small, or be erratic towards the end if too large.
+- It works best for multiplication and division probably because in log-space those operations are sums. It struggles a bit more with addition and subtraction but it is close enough for most scenarios.
+- It cannot extrapolate to numbers orders of magnitude larger than the ones it was trained on, at least not for the sizes that were tested.
+- The training does not seem to benefit much from parallelism. This has been tested both on a low and high-end GPUs. The optimal parallelism is usually 1 or 2 threads.
 
-Everything — production, the sweep, the calculator and the metrics — uses this
-one encoding through `run/tokenizer.py`. Do not introduce a second one; the
-repo previously carried two and they drifted apart.
+## AI Disclosure
+Even though the design has been made by myself, an LLM (DeepSeek V4.1 Flash 1017) has been used to generate the bulk of the code. I've tried cleaning it up several times, but it's still a mess. The total cost of this project in tokens has been ~$4.
 
-Decoding rounds the sign rather than scaling it: the sign is a classification,
-so a head at 0.6 reads as 1. Relative error is computed in float64.
+The purpose of this project was not to code in Python but to learn the concepts of machine learning at a lower level and it has allowed me to do that in a short period of time.
+
+---
+\* So long as they do not involve more than one calculation. Use at your own risk. No warranty. Pls don't sue me.

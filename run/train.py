@@ -6,18 +6,14 @@ import os
 import random
 import time
 
-import numpy
-import torch
-from torch import nn
-from torch.utils.data import DataLoader
-
 import dataset_gen
 import helpers
+import numpy
 import tokenizer
-# The single-seed MLP used by train.py/calculator.py. run/model.py is the
-# batched-seed architecture used by the sweep; the two are different modules,
-# not two generations of the same one.
+import torch
 from calculator_model import CalculatorMLP
+from torch import nn
+from torch.utils.data import DataLoader
 
 # Must be set before any parallel/interop work happens, so do it at import time.
 # The interop pool defaults to the core count (12 here); leaving it high
@@ -28,9 +24,9 @@ torch.set_num_interop_threads(1)
 # Config. Every field here is written into the checkpoint so the calculator
 # never has to guess how the model was built.
 # ----------------------------------------------------------------------------
-DATASET_SIZE = 10_000_000
-TESTING_PERCENTAGE = 5  # 500k held-out rows, plenty for a stable within5
-EPOCH_COUNT = 100  # see "Picking EPOCH_COUNT" below
+DATASET_SIZE = 1_000_000
+TESTING_PERCENTAGE = 10
+EPOCH_COUNT = 50  # see "Picking EPOCH_COUNT" below
 LEARNING_RATE = 3e-3  # peak
 BATCH_SIZE = 256  # was 64
 HIDDEN_LAYERS = (64, 64, 64)
@@ -609,7 +605,7 @@ def selftest():
     if failures:
         print(f"SELFTEST FAILED: {len(failures)} check(s): {failures}")
         raise SystemExit(1)
-    print(f"SELFTEST PASSED: all checks green, no training run needed")
+    print("SELFTEST PASSED: all checks green, no training run needed")
 
 
 def _oracle_rows(count):

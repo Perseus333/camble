@@ -1,10 +1,4 @@
-"""Training loop and samplers.
-
-Fixes:
-  * divergence checked every 500 steps, not every step (no per-step sync)
-  * EMA initialised to the first batch loss (first curve point is meaningful)
-  * legacy LR schedule stepped per-epoch
-"""
+"""Training loop and samplers."""
 
 import math
 import time
