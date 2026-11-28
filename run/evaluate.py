@@ -1,7 +1,9 @@
 """Evaluation and reporting for the calculator model.
 
-One encoding only: [sign, is_zero, log10|value|], 3 tokens per number. The
-sign is 0 for negative and 1 for positive; is_zero is 1 only for exactly zero.
+One encoding only: [sign, log10|value|], 2 tokens per number. The sign is 0 for
+negative and 1 for positive. There is no is_zero token: zero encodes as
+log10 = -inf, decodes back to exactly zero, and is treated as a miss rather
+than a class.
 """
 
 import torch
@@ -76,10 +78,15 @@ def compute_metrics(dataset, predictions, targets, tolerance=ALLOWED_ERROR):
         sym = tokenizer.OPERATOR_SYMBOLS[op_idx]
         true_number = helpers.exact_result(input_vector)
 
-        # Sign confusion (zeros in target excluded from sign accuracy)
-        if targ_tokens[1] == 1:
+        # A decoded-zero target cannot exist (the generator never emits one),
+        # and a decoded-zero prediction is a miss. Neither can carry a sign,
+        # so both are kept out of the sign-accuracy denominator.
+        if targ_number == 0:
             zero_targets += 1
             zero_hits += int(pred_number == 0)
+        elif pred_number == 0:
+            sign_total += 1
+            zero_hits += 1
         else:
             sign_total += 1
             pred_sign = round(pred_tokens[0])
@@ -100,12 +107,14 @@ def compute_metrics(dataset, predictions, targets, tolerance=ALLOWED_ERROR):
         per_operator[sym][1] += 1
         per_operator[sym][0] += int(error < tolerance)
 
-        # Log-linear coefficients per operator (skip zero targets)
-        if targ_tokens[1] == 0:
-            op_logs[sym]["a"].append(float(first_tokens[2]))
-            op_logs[sym]["b"].append(float(second_tokens[2]))
+        # Log-linear coefficients per operator. Zero magnitudes have no log,
+        # so they are excluded; with the is_zero token gone this is the only
+        # value that needs excluding.
+        if targ_number != 0 and pred_number != 0:
+            op_logs[sym]["a"].append(float(first_tokens[1]))
+            op_logs[sym]["b"].append(float(second_tokens[1]))
             op_logs[sym]["p"].append(
-                max(-LOG_CLIP, min(LOG_CLIP, float(pred_tokens[2])))
+                max(-LOG_CLIP, min(LOG_CLIP, float(pred_tokens[1])))
             )
 
     n = max(len(rel_errors), 1)

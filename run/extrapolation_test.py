@@ -30,12 +30,14 @@ This script does NOT retrain and does NOT modify any existing file.
 ENCODING NOTE (important)
 -------------------------
 The checkpoint this script was originally written against used the
-[sign(0/1), is_zero(0/1), log10] encoding with 3 tokens per number, which is
-now the ONLY encoding in the repo (`run/tokenizer.py`). The script therefore
-uses `tokenizer` directly: its first layer is (64, 10) for the input and the
-output head is 3-wide.
+[sign(0/1), is_zero(0/1), log10] encoding with 3 tokens per number. The
+is_zero token has since been removed: the repo now has ONE encoding, the
+[sign(0/1), log10] pair in `run/tokenizer.py`, so the first layer is (64, 8)
+for the input and the output head is 2-wide. Zero is not representable — a
+zero result is dropped rather than encoded, which is why `run_sweep` rejects
+those rows before scoring them.
 
-VALIDATION: re-run against a matching 3-token checkpoint before quoting any
+VALIDATION: re-run against a matching 2-token checkpoint before quoting any
 number from here; the values in results/ were produced by an older checkpoint.
 
 Usage:
@@ -62,7 +64,7 @@ OPERATORS = tokenizer.OPERATORS
 OPERATOR_SYMBOLS = tokenizer.OPERATOR_SYMBOLS
 NUM_OPERATORS = tokenizer.NUM_OPERATORS
 
-LOG_CLIP = 30.0
+LOG_CLIP = helpers.LOG_CLIP
 
 # Training domain. dataset_gen.MAX_EXPONENT = 6, so inputs span
 # |value| in [1e-5, 1e5]; test_fixed.csv independently spans exactly [-5, +5]
@@ -103,10 +105,10 @@ def encode(a, op_index, b):
 
 
 def decode(output_vector):
-    """Decode a model output row, rounding the flags the way the metric does."""
-    sign_raw, iszero_raw, log_raw = (float(t) for t in output_vector)
-    log_val = min(LOG_CLIP, max(-LOG_CLIP, log_raw))
-    if round(iszero_raw) == 1:
+    """Decode a model output row, flooring the log the way the metric does."""
+    sign_raw, log_raw = (float(t) for t in output_vector)
+    log_val = min(LOG_CLIP, max(tokenizer.LOG10_MIN, log_raw))
+    if log_val <= tokenizer.LOG10_MIN:
         return 0.0
     return (1.0 if round(sign_raw) == 1 else -1.0) * (10.0 ** log_val)
 
@@ -133,10 +135,13 @@ def run_sweep(model, stats, shifts, rows_per_shift, seed=0xE47A):
                 true_v = OPERATORS[op_index](a, b)
                 if true_v is None or not math.isfinite(true_v):
                     continue
-                if not (1e-18 < abs(true_v) < 1e18):
+                # A zero result has no token (log10(0) is undefined), so it is
+                # counted as rejected rather than encoded and scored.
+                if true_v == 0:
                     n_rejected += 1
                     continue
-                if true_v == 0:
+                if not (1e-18 < abs(true_v) < 1e18):
+                    n_rejected += 1
                     continue
 
                 kappa = (abs(a) + abs(b)) / abs(true_v)
@@ -286,8 +291,9 @@ def main():
         b = boundary.get(op)
         L.append(f"  '{op}' : " + (f"1e{b}" if b is not None else "none reached"))
     L.append("")
-    L.append("n/a means no evaluable draws: every sample either landed outside")
-    L.append("1e-18 < |result| < 1e18 (the filter dataset_gen applies) or was a")
+    L.append("n/a means no evaluable draws: every sample either produced a zero")
+    L.append("result (not representable — log10(0) is undefined), landed outside")
+    L.append("1e-18 < |result| < 1e18 (the filter dataset_gen applies), or was a")
     L.append("near-cancellation case excluded above.")
 
     text = "\n".join(L)

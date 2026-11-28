@@ -3,7 +3,7 @@
 test_buffers_and_pool — consecutive online buffers differ; 640k pool has
                         no duplicate rows.
 test_ks              — two-sample KS of the online sampler vs train_fixed.csv
-                        on all 13 columns.
+                        on all 10 columns.
 test_schema          — every row written to a shard has the same columns,
                         even when the dicts provided have different keys.
 test_metric_port     — new compute_metrics agrees with old evaluate on a
@@ -38,6 +38,8 @@ import common as C
 import data as D
 import metrics as MET
 import training as T
+import tokenizer
+from tokenizer import LOG10_MIN as ILOG10_MIN
 
 
 def test_buffers_and_pool():
@@ -78,7 +80,6 @@ def test_ks(csv_path=None, n=200_000):
         f"bad_cols={[c['col'] for c in bad_cols]}"
     )
     print(f"  op_ref={report['op_ref']}  op_fresh={report['op_fresh']}")
-    print(f"  z_ref={report['z_ref']}  z_fresh={report['z_fresh']}")
     assert report["passed"], (
         "KS test failed — online sampler differs from train_fixed.csv"
     )
@@ -195,8 +196,9 @@ def test_metric_port(csv_path=None, n=2000):
 
     The original version of this test compared against the v1
     `evaluate.compute_metrics`. That comparison is no longer possible: the
-    repository now has exactly one tokenizer and one evaluator, and the v1
-    reference CSVs are 13-column / 3-token, matching both.
+    repository now has exactly one tokenizer and one evaluator, and the
+    reference CSVs are 10-column / 2-token, matching both. The is_zero token
+    has been removed, so the layout is [sign, log10|value|].
 
     This test recomputes `within5` and `sign_accuracy` directly from the CSV
     with plain Python + float64, and checks the vectorized metric against it.
@@ -217,8 +219,8 @@ def test_metric_port(csv_path=None, n=2000):
     assert rows, f"no rows read from {csv_path}"
 
     raw = np.asarray(rows, dtype=np.float64)
-    inputs = torch.from_numpy(raw[:, :10].astype(np.float32))
-    targets = torch.from_numpy(raw[:, 10:13].astype(np.float32))
+    inputs = torch.from_numpy(raw[:, :8].astype(np.float32))
+    targets = torch.from_numpy(raw[:, 8:10].astype(np.float32))
 
     torch.manual_seed(7)
     preds = targets + 0.1 * torch.randn_like(targets)
@@ -234,20 +236,21 @@ def test_metric_port(csv_path=None, n=2000):
     sign_total = 0
 
     for i in range(len(raw)):
-        # Layout: a = cols 0-2, op one-hot = 3-6, b = 7-9, target = 10-12.
-        a_sign, a_zero, a_log = inputs64[i, 0], inputs64[i, 1], inputs64[i, 2]
-        b_sign, b_zero, b_log = inputs64[i, 7], inputs64[i, 8], inputs64[i, 9]
-        op = int(np.argmax(inputs64[i, 3:7]))
+        # Layout: a = cols 0-1, op one-hot = 2-5, b = cols 6-7, target = 8-9.
+        a_sign, a_log = inputs64[i, 0], inputs64[i, 1]
+        b_sign, b_log = inputs64[i, 6], inputs64[i, 7]
+        op = int(np.argmax(inputs64[i, 2:6]))
 
-        # Encoding is [sign, is_zero, log10|value|] with sign 1 => positive,
-        # 0 => negative, and is_zero 1 => exactly zero.
-        def _dec(sign, zero, log):
-            if round(zero) == 1:
+        # Encoding is [sign, log10|value|] with sign 1 => positive, 0 =>
+        # negative. There is no is_zero token: a log at or below LOG10_MIN
+        # decodes to zero, and zero is outside the domain.
+        def _dec(sign, log):
+            if log <= ILOG10_MIN:
                 return 0.0
             return (1.0 if round(sign) == 1 else -1.0) * 10 ** log
 
-        a = _dec(a_sign, a_zero, a_log)
-        b = _dec(b_sign, b_zero, b_log)
+        a = _dec(a_sign, a_log)
+        b = _dec(b_sign, b_log)
 
         if op == 0:
             true = a + b
@@ -259,17 +262,16 @@ def test_metric_port(csv_path=None, n=2000):
             true = a / b if b != 0 else float("nan")
 
         # decoded prediction, matching the sign-binarisation the metric uses
-        # Prediction decode mirrors run/metrics.py exactly: the zero flag is
-        # rounded, and the sign is binarised at 0/1 (not clamped) so a head at
-        # -0.9995 still counts as negative.
-        p_sign = round(preds64[i, 0], )
+        # Prediction decode mirrors run/metrics.py exactly: the sign is
+        # binarised at 0/1 (not clamped) so a head at -0.9995 still counts as
+        # negative.
         p_sign = round(preds64[i, 0])
-        p_zero = round(preds64[i, 1])
-        p_log = preds64[i, 2]
-        pred = 0.0 if p_zero == 1 else (1.0 if p_sign == 1 else -1.0) * 10 ** p_log
+        p_log = preds64[i, 1]
+        magnitude = (1.0 if p_sign == 1 else -1.0) * 10**p_log
+        pred = 0.0 if p_log <= ILOG10_MIN else magnitude
 
         t_sign = round(targets64[i, 0])
-        if round(targets64[i, 1]) == 1:
+        if targets64[i, 1] <= ILOG10_MIN:
             pass
         else:
             sign_total += 1

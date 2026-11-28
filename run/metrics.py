@@ -1,5 +1,11 @@
 """Metrics + bins.  Fixes the within0.5 mislabel and matches old code exactly
-on the key fields (verified by test_data.test_metric_port)."""
+on the key fields (verified by test_data.test_metric_port).
+
+Numbers are [sign, log10|value|] — the is_zero token is gone. Zero has no
+encoding, so every row here is a genuine nonzero row and the only zero-related
+bookkeeping left is `zero_hits`, which counts predictions that decoded to zero
+(always a miss, and always outside the domain the model was trained on).
+"""
 
 import numpy as np
 import torch
@@ -11,17 +17,21 @@ TOL = 5e-2
 
 
 def _decode_tokens(tokens):
+    """[sign, log10|value|] token rows -> float64 physical values.
+
+    There is no zero token. Zero is what a log at or below LOG10_MIN decodes
+    to, and every caller filters those rows out rather than scoring them.
+    """
     t = tokens.to(torch.float64)
-    is_zero = t[..., 1].round().clamp(0, 1) == 1
     sign = torch.where(t[..., 0].round().clamp(0, 1) == 1, 1.0, -1.0)
-    num = sign * (10.0 ** t[..., 2].clamp(-300, 300))
-    return torch.where(is_zero, torch.zeros_like(num), num)
+    num = sign * (10.0 ** t[..., 1].clamp(-300, 300))
+    return torch.where(t[..., 1] <= tokenizer.LOG10_MIN, torch.zeros_like(num), num)
 
 
 def _decode_inputs(inputs):
-    a = _decode_tokens(inputs[..., 0:3])
-    b = _decode_tokens(inputs[..., 7:10])
-    op = inputs[..., 3:7].argmax(dim=-1)
+    a = _decode_tokens(inputs[..., 0:2])
+    b = _decode_tokens(inputs[..., 6:8])
+    op = inputs[..., 2:6].argmax(dim=-1)
     return a, b, op
 
 
@@ -43,8 +53,10 @@ def compute_metrics(inputs, preds, targets):
 
     pred_sign = preds[..., 0].round().clamp(0, 1)
     targ_sign = targets[..., 0].round().clamp(0, 1)
-    pred_zero = preds[..., 1].round().clamp(0, 1)
 
+    # Zero results cannot be scored — the relative error has no denominator —
+    # and they are outside the domain: the generator rejects them, so the
+    # reference sets contain none. Nothing is dropped in practice.
     is_zero = true_num == 0
     nonzero = ~is_zero
     rel_err = torch.where(
@@ -87,7 +99,9 @@ def compute_metrics(inputs, preds, targets):
     sign_acc = sign_correct / max(sign_total, 1)
 
     zero_targets = int(is_zero.sum().item())
-    zero_hits = int((is_zero & (pred_zero == 1)).sum().item())
+    # What used to be read off the is_zero head is now read off the magnitude:
+    # a prediction at or below LOG10_MIN is the model saying "this is zero".
+    zero_hits = int(((preds[..., 1] <= tokenizer.LOG10_MIN) & nonzero).sum().item())
 
     per_op = {}
     for i, sym in enumerate(tokenizer.OPERATOR_SYMBOLS):
@@ -117,12 +131,14 @@ def compute_metrics(inputs, preds, targets):
         "true_num": true_num.numpy(),
         "pred_num": pred_num.numpy(),
         "rel_err": rel_err.numpy(),
+        # Always False — kept as the row filter for anything that scores a
+        # prediction, now that no zero can be encoded.
         "is_zero": is_zero.numpy(),
     }
     return scalar, per_row
 
 
-def _bin_apply(name, a, b, op, is_zero, rel_err):
+def _bin_apply(name, a, b, op, rel_err):
     abs_a = np.abs(a)
     abs_b = np.abs(b)
 
@@ -133,9 +149,8 @@ def _bin_apply(name, a, b, op, is_zero, rel_err):
         kappa = np.where(
             abs_res > 0, (abs_a + abs_b) / np.maximum(abs_res, 1e-300), np.inf
         )
-        m_zero = is_addsub & is_zero
-        m_add = is_addsub & ~is_zero & (kappa <= 1 + 1e-6)
-        m_sub = is_addsub & ~is_zero & (kappa > 1 + 1e-6)
+        m_add = is_addsub & (kappa <= 1 + 1e-6)
+        m_sub = is_addsub & (kappa > 1 + 1e-6)
         return {
             "add": m_add,
             "sub_k1_3": m_sub & (kappa <= 3),
@@ -144,7 +159,6 @@ def _bin_apply(name, a, b, op, is_zero, rel_err):
             "sub_k100_1e4": m_sub & (kappa > 100) & (kappa <= 1e4),
             "sub_k1e4_1e5": m_sub & (kappa > 1e4) & (kappa <= 1e5),
             "sub_k_gt_1e5": m_sub & (kappa > 1e5),
-            "exact_zero": m_zero,
         }
 
     if name == "dlog":
@@ -179,12 +193,14 @@ def _bin_apply(name, a, b, op, is_zero, rel_err):
 def compute_bins(per_row, family):
     a, b, op = per_row["a"], per_row["b"], per_row["op"]
     is_zero, err = per_row["is_zero"], per_row["rel_err"]
+    # is_zero is always False now; it stays as the one place that decides which
+    # rows are scored, so a future source of zero rows cannot leak into a bin.
     valid = ~np.isnan(err) & ~is_zero
     is_err = valid & (err >= TOL)
     total_err = max(int(is_err.sum()), 1)
 
     rows = []
-    for label, mask in _bin_apply(family, a, b, op, is_zero, err).items():
+    for label, mask in _bin_apply(family, a, b, op, err).items():
         m = mask & valid
         n = int(m.sum())
         if n == 0:

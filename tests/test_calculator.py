@@ -1,10 +1,10 @@
-"""Calculator and evaluation path, in the repo's one (3-token) encoding.
+"""Calculator and evaluation path, in the repo's one (2-token) encoding.
 
 These are the regressions that made `calculator.py --test` unusable:
 
   test_single_tokenizer   — run/tokenizer.py is the only number encoding, it is
-                            3 tokens per number, and no version-suffixed
-                            duplicate module has crept back in.
+                            2 tokens per number with no is_zero token, and no
+                            version-suffixed duplicate module has crept back in.
   test_calculator_metrics — a model that reproduces the reference targets
                             exactly must score within5 = 1.0 and a
                             quantization_max at the float32 noise floor. This
@@ -13,6 +13,9 @@ These are the regressions that made `calculator.py --test` unusable:
   test_calculator_cli     — the `--test` and one-shot paths run end to end on a
                             real checkpoint, so a missing/broken module import
                             (which once made `--test` unusable) fails the test.
+  test_calculator_rejects_zero — nothing may be zero: operands, divisors and
+                            exact results are all refused, because the encoding
+                            has no token for zero.
 """
 
 import os
@@ -44,7 +47,7 @@ OUTPUT_SIZE = tokenizer.TOKENS_PER_NUMBER
 
 
 def test_single_tokenizer():
-    assert tokenizer.TOKENS_PER_NUMBER == 3, tokenizer.TOKENS_PER_NUMBER
+    assert tokenizer.TOKENS_PER_NUMBER == 2, tokenizer.TOKENS_PER_NUMBER
     # Exactly one encoding means exactly one tokenizer module. A version-suffixed
     # duplicate is how the two drifted apart before.
     duplicates = [f for f in os.listdir(RUN_DIR) if f.startswith(("v1_", "v2_"))]
@@ -55,16 +58,21 @@ def test_single_tokenizer():
         source = open(os.path.join(RUN_DIR, name)).read()
         assert "v2_tokenizer" not in source, f"{name} still imports v2_tokenizer"
 
-    assert tokenizer.tokenize_num(0) == [1, 1, 0.0]
-    assert tokenizer.tokenize_num(5678) == [1, 0, np.log10(5678)]
+    assert tokenizer.tokenize_num(5678) == [1, np.log10(5678)]
     assert tokenizer.tokenize_num(-5678)[0] == 0
-    assert tokenizer.detokenize_num([1, 0, 2.0]) == 100.0
-    assert tokenizer.detokenize_num([0, 0, 2.0]) == -100.0
-    assert tokenizer.detokenize_num([0, 1, 5.0]) == 0
+    assert tokenizer.detokenize_num([1, 2.0]) == 100.0
+    assert tokenizer.detokenize_num([0, 2.0]) == -100.0
+    # Zero has no token. It is what the bottom of the log range decodes to,
+    # and the sign must not flip it to -0.0 on the way out.
+    assert tokenizer.tokenize_num(0) == [1, float("-inf")]
+    assert tokenizer.detokenize_num([1, float("-inf")]) == 0.0
+    assert tokenizer.detokenize_num([0, float("-inf")]) == 0.0
+    assert tokenizer.detokenize_num([0, tokenizer.LOG10_MIN - 1]) == 0.0
     # The reference CSV and the tokenizer agree on the sign convention.
     raw = np.loadtxt(REF_TEST_CSV, delimiter=",", dtype="float64", max_rows=200)
-    assert set(np.unique(raw[:, [0, 7, 10]])) <= {0.0, 1.0}
-    assert (raw[:, [1, 8, 11]] == 0).all(), "reference data marks a zero operand"
+    assert raw.shape[1] == 10, raw.shape
+    assert set(np.unique(raw[:, [0, 5, 8]])) <= {0.0, 1.0}
+    assert np.isfinite(raw).all(), "reference data contains a zero"
     print("[test_single_tokenizer] OK")
 
 
@@ -74,9 +82,8 @@ class _PerfectModel(torch.nn.Module):
     def __init__(self, targets, stats):
         super().__init__()
         self.register_buffer("sign", targets[:, 0])
-        self.register_buffer("zero", targets[:, 1])
         self.register_buffer(
-            "std_log", (targets[:, 2] - stats["mu_out"]) / stats["sigma_out"]
+            "std_log", (targets[:, 1] - stats["mu_out"]) / stats["sigma_out"]
         )
         self.i = 0
 
@@ -85,7 +92,6 @@ class _PerfectModel(torch.nn.Module):
         out = torch.stack(
             [
                 self.sign[self.i : self.i + n],
-                self.zero[self.i : self.i + n],
                 self.std_log[self.i : self.i + n],
             ],
             dim=1,
@@ -125,20 +131,20 @@ def test_calculator_metrics():
     # inputs would be wrong: a handful of near-cancellation rows differ in the
     # 4th digit purely from float32 rounding of the operands, and the metric is
     # correct to use what the model actually saw.
-    decode = lambda s, z, l: np.where(  # noqa: E731
-        np.round(z) == 1, 0.0, np.where(np.round(s) == 1, 1.0, -1.0) * 10.0**l
-    )
+    #
+    # Layout: a = cols 0-1, op one-hot = 2-5, b = cols 6-7, target = 8-9.
+    decode = lambda s, l: np.where(np.round(s) == 1, 1.0, -1.0) * 10.0**l  # noqa: E731
     raw32 = raw.astype("float32").astype("float64")
-    a = decode(raw32[:, 0], raw32[:, 1], raw32[:, 2])
-    b = decode(raw32[:, 7], raw32[:, 8], raw32[:, 9])
+    a = decode(raw32[:, 0], raw32[:, 1])
+    b = decode(raw32[:, 6], raw32[:, 7])
     exact = np.abs(a) * 0.0
-    op = raw32[:, 3:7].argmax(axis=1)
+    op = raw32[:, 2:6].argmax(axis=1)
     for index, function in enumerate(
         (lambda x, y: x + y, lambda x, y: x - y, lambda x, y: x * y, lambda x, y: x / y)
     ):
         mask = op == index
         exact[mask] = function(a[mask], b[mask])
-    stored = decode(raw32[:, 10], raw32[:, 11], raw32[:, 12])
+    stored = decode(raw32[:, 8], raw32[:, 9])
     independent = np.abs(np.abs(stored - exact) / exact).max()
     assert abs(independent - metrics["quantization_max"]) < 1e-6, (
         f"metric {metrics['quantization_max']:.3e} vs CSV {independent:.3e}"
@@ -146,14 +152,14 @@ def test_calculator_metrics():
     # From full-precision inputs the same quantity is far smaller, which pins
     # the figure to float32 operand rounding rather than a decode mistake.
     exact64 = np.abs(a) * 0.0
-    a64 = decode(raw[:, 0], raw[:, 1], raw[:, 2])
-    b64 = decode(raw[:, 7], raw[:, 8], raw[:, 9])
+    a64 = decode(raw[:, 0], raw[:, 1])
+    b64 = decode(raw[:, 6], raw[:, 7])
     for index, function in enumerate(
         (lambda x, y: x + y, lambda x, y: x - y, lambda x, y: x * y, lambda x, y: x / y)
     ):
         mask = op == index
         exact64[mask] = function(a64[mask], b64[mask])
-    stored64 = decode(raw[:, 10], raw[:, 11], raw[:, 12])
+    stored64 = decode(raw[:, 8], raw[:, 9])
     assert np.abs(np.abs(stored64 - exact64) / exact64).max() < 1e-12
     print(
         f"[test_calculator_metrics] OK (within5=1.0, "
@@ -165,7 +171,7 @@ def _make_checkpoint(path):
     model = CalculatorMLP(INPUT_SIZE, OUTPUT_SIZE, (16, 16))
     torch.save(
         {
-            "format_version": 3,
+            "format_version": 4,
             "state_dict": model.state_dict(),
             "stats": {"mu_in": 0.0, "sigma_in": 1.0, "mu_out": 0.0, "sigma_out": 1.0},
             "config": {
@@ -182,7 +188,7 @@ def _make_checkpoint(path):
 
 
 def test_calculator_cli():
-    """One-shot and --test must both run against a real 3-token checkpoint."""
+    """One-shot and --test must both run against a real 2-token checkpoint."""
     with tempfile.TemporaryDirectory() as tmp:
         checkpoint = os.path.join(tmp, "calculator_model.pt")
         _make_checkpoint(checkpoint)
@@ -209,8 +215,39 @@ def test_calculator_cli():
     print("[test_calculator_cli] OK")
 
 
+def test_calculator_rejects_zero():
+    """Zero must be refused everywhere it could enter or leave.
+
+    With no is_zero token there is no way to encode a zero operand or a zero
+    result, so the calculator has to reject both rather than tokenize a
+    log10(0) = -inf the model has never seen.
+    """
+    import calculator
+
+    rejected = ["0 * 3", "3 + 0", "0 / 5", "5 - 5", "3 - 3", "0", "1e-400"]
+    for text in rejected:
+        try:
+            a, op_index, _symbol, b = calculator.parse_expression(text)
+            calculator.validate(a, op_index, b)
+        except calculator.InputError:
+            continue
+        raise AssertionError(f"{text!r} was accepted but must be refused")
+
+    # And the accepted path still works, including the exact-cancellation
+    # neighbour that is just inside the domain.
+    for text in ["5 * 78", "3 + 4", "5 - 4.999999", "1 / 7"]:
+        a, op_index, _symbol, b = calculator.parse_expression(text)
+        assert calculator.validate(a, op_index, b) != 0
+
+    # Encoding a value the validator rejected would produce -inf, so check the
+    # refusal is real and not just a printed message.
+    assert np.isneginf(tokenizer.tokenize_num(0)[1])
+    print("[test_calculator_rejects_zero] OK")
+
+
 if __name__ == "__main__":
     test_single_tokenizer()
     test_calculator_metrics()
     test_calculator_cli()
+    test_calculator_rejects_zero()
     print("[test_calculator] all OK")

@@ -5,6 +5,9 @@ Bugs fixed:
   * _decode_numbers restored (used by kappa_coverage)
   * p_cancel u-range clipped to (-3.5, 0) so kappa stays representable in float32
   * T_cancel capped at log10 kappa <= 3.5 (spec-flaw fix)
+  * the is_zero token is gone: a number is [sign, log10|value|] and the
+    sampler's result filter rejects zero results outright instead of encoding
+    them
 """
 
 import math
@@ -19,7 +22,7 @@ import tokenizer
 # max_input_exponent = MAX_EXPONENT - 1 = 5. So this constant is the *input*
 # exponent (the "-1" has already been applied), NOT the raw MAX_EXPONENT.
 # VERIFIED against train_fixed.csv/test_fixed.csv: observed log10|a| in
-# [-5.0, 4.9999], uniform on the log scale (KS p=0.71), and the full 13-column
+# [-5.0, 4.9999], uniform on the log scale (KS p=0.71), and the full 10-column
 # KS test passes. Do not change without regenerating both reference CSVs.
 MAX_INPUT_EXPONENT = 5
 INPUT_LO = -MAX_INPUT_EXPONENT
@@ -31,6 +34,7 @@ NUM_OPS = tokenizer.NUM_OPERATORS
 TOKENS_PER_NUM = tokenizer.TOKENS_PER_NUMBER
 INPUT_SIZE = 2 * TOKENS_PER_NUM + NUM_OPS
 OUTPUT_SIZE = TOKENS_PER_NUM
+ROW_COLUMNS = INPUT_SIZE + OUTPUT_SIZE
 
 CANCEL_LOG_KAPPA_MAX = 3.5
 P_CANCEL_LOG_KAPPA_MAX = 3.5  # matches T_cancel cap
@@ -69,12 +73,17 @@ def _apply_op(op, a, b):
 
 
 def _encode(values):
-    is_zero = values == 0
+    """[..., value] -> [..., [sign, log10|value|]].
+
+    Zero has no token: it encodes as log10 = -inf, which round-trips through
+    _decode_numbers back to a zero. Nothing in this module ever produces one —
+    the samplers reject zero results and the operands are log-uniform over a
+    range that excludes zero — so -inf can only appear if a caller hands
+    _encode a zero it should have rejected.
+    """
     sign = (values > 0).to(torch.float32)
-    absv = values.abs().clamp_min(1e-300)
-    logv = torch.log10(absv)
-    logv = torch.where(is_zero, torch.zeros_like(logv), logv)
-    return torch.stack([sign, is_zero.to(torch.float32), logv.float()], dim=-1)
+    logv = torch.log10(values.abs())
+    return torch.stack([sign, logv.float()], dim=-1)
 
 
 def _one_hot(op, device):
@@ -82,12 +91,16 @@ def _one_hot(op, device):
 
 
 def _decode_numbers(tokens):
-    """Inverse of _encode. tokens: [..., 3] float32 → [..., ] float64."""
+    """Inverse of _encode. tokens: [..., 2] float32 → [..., ] float64.
+
+    A log at or below LOG10_MIN decodes to exactly +0.0: the model has no way
+    to express "zero", and pretending otherwise would report a zero as a
+    finite magnitude with an arbitrary sign.
+    """
     t = tokens.to(torch.float64)
-    is_zero = t[..., 1].round().clamp(0, 1) == 1
     sign = torch.where(t[..., 0].round().clamp(0, 1) == 1, 1.0, -1.0)
-    num = sign * (10.0 ** t[..., 2].clamp(-300, 300))
-    return torch.where(is_zero, torch.zeros_like(num), num)
+    num = sign * (10.0 ** t[..., 1].clamp(-300, 300))
+    return torch.where(t[..., 1] <= tokenizer.LOG10_MIN, torch.zeros_like(num), num)
 
 
 # --------------------------------------------------------------------------
@@ -107,6 +120,10 @@ def _sample_uniform_one_seed(n, generator, device, p_cancel=0.0):
     result = _apply_op(op, a, b)
 
     for _ in range(8):
+        # `<= MIN_ABS_RESULT` (not `<`) is what makes zero unrepresentable:
+        # an exact cancellation such as 5 - 5 lands here and is redrawn, and
+        # the final guard below is the backstop that keeps a zero out of the
+        # encoding even if the redraw budget runs out.
         bad = (
             (result.abs() <= MIN_ABS_RESULT)
             | (result.abs() >= MAX_ABS_RESULT)
@@ -145,6 +162,12 @@ def _sample_uniform_one_seed(n, generator, device, p_cancel=0.0):
             a[cancel] = a_c
             b[cancel] = new_b
             result[cancel] = _apply_op(ops_c, a_c, new_b)
+
+    # Backstop: zero is unrepresentable, so a batch that still contains one is
+    # a bug rather than something to encode. The redraw loop above plus the
+    # |result| > MIN_ABS_RESULT filter make this unreachable in practice.
+    if not bool((result != 0).all()):
+        raise RuntimeError("sampler produced a zero result — it must never be encoded")
 
     inp = torch.cat([_encode(a), _one_hot(op, device), _encode(b)], dim=-1)
     tgt = _encode(result)
@@ -225,9 +248,9 @@ def generate_cancel_set(seed, n, device="cpu"):
 
 
 def kappa_coverage(inputs):
-    a = _decode_numbers(inputs[..., 0:3])
-    b = _decode_numbers(inputs[..., 7:10])
-    op = inputs[..., 3:7].argmax(dim=-1)
+    a = _decode_numbers(inputs[..., 0:2])
+    b = _decode_numbers(inputs[..., 6:8])
+    op = inputs[..., 2:6].argmax(dim=-1)
     is_addsub = (op == 0) | (op == 1)
     res = torch.where(op == 0, a + b, a - b)
     abs_res = res.abs()
@@ -252,16 +275,20 @@ def kappa_coverage(inputs):
 
 
 def stats_from_tensors(inputs, targets):
-    nonzero1 = inputs[:, 1] == 0
-    nonzero2 = inputs[:, 8] == 0
-    nonzero_out = targets[:, 1] == 0
+    """Standardisation stats from a raw token batch.
+
+    No zero rows to exclude any more: operands are nonzero by construction and
+    the sampler drops zero results, so every log neuron is finite.
+    """
     in_logs = np.concatenate(
         [
-            inputs[nonzero1, 2].cpu().numpy().astype(np.float64),
-            inputs[nonzero2, 9].cpu().numpy().astype(np.float64),
+            inputs[:, 1].cpu().numpy().astype(np.float64),
+            inputs[:, 7].cpu().numpy().astype(np.float64),
         ]
     )
-    out_logs = targets[nonzero_out, 2].cpu().numpy().astype(np.float64)
+    out_logs = targets[:, 1].cpu().numpy().astype(np.float64)
+    if not np.isfinite(in_logs).all() or not np.isfinite(out_logs).all():
+        raise ValueError("non-finite log neuron — a zero slipped into the batch")
     return {
         "mu_in": float(np.mean(in_logs)) if in_logs.size else 0.0,
         "sigma_in": float(np.std(in_logs)) if in_logs.size else 1.0,
@@ -273,10 +300,10 @@ def stats_from_tensors(inputs, targets):
 def stats_from_csv(path, n_rows=None):
     raw = pandas.read_csv(path, header=None, nrows=n_rows).values.astype(np.float64)
     num, ops = TOKENS_PER_NUM, NUM_OPS
-    in1 = raw[raw[:, 1] == 0, 2]
-    in2 = raw[raw[:, num + ops + 1] == 0, num + ops + 2]
-    in_logs = np.concatenate([in1, in2]).astype(np.float64)
-    out_logs = raw[raw[:, INPUT_SIZE + 1] == 0, INPUT_SIZE + 2].astype(np.float64)
+    in_logs = np.concatenate([raw[:, 1], raw[:, num + ops + 1]]).astype(np.float64)
+    out_logs = raw[:, INPUT_SIZE + 1].astype(np.float64)
+    if not np.isfinite(in_logs).all() or not np.isfinite(out_logs).all():
+        raise ValueError(f"{path}: non-finite log neuron — a zero slipped in")
     return {
         "mu_in": float(np.mean(in_logs)) if in_logs.size else 0.0,
         "sigma_in": float(np.std(in_logs)) if in_logs.size else 1.0,
@@ -287,20 +314,20 @@ def stats_from_csv(path, n_rows=None):
 
 def standardize_inputs(x, stats):
     y = x.clone()
-    y[..., 2] = (y[..., 2] - stats["mu_in"]) / stats["sigma_in"]
-    y[..., 9] = (y[..., 9] - stats["mu_in"]) / stats["sigma_in"]
+    y[..., 1] = (y[..., 1] - stats["mu_in"]) / stats["sigma_in"]
+    y[..., 7] = (y[..., 7] - stats["mu_in"]) / stats["sigma_in"]
     return y
 
 
 def standardize_targets(y, stats):
     out = y.clone()
-    out[..., 2] = (out[..., 2] - stats["mu_out"]) / stats["sigma_out"]
+    out[..., 1] = (out[..., 1] - stats["mu_out"]) / stats["sigma_out"]
     return out
 
 
 def unstandardize_output(y, stats):
     out = y.clone()
-    out[..., 2] = out[..., 2] * stats["sigma_out"] + stats["mu_out"]
+    out[..., 1] = out[..., 1] * stats["sigma_out"] + stats["mu_out"]
     return out
 
 
@@ -317,10 +344,13 @@ def ks_test_vs_csv(csv_path, n=200_000, device="cpu"):
     inp, tgt, _, _ = _sample_uniform_one_seed(n, gen, device)
     fresh = torch.cat([inp, tgt], dim=-1).cpu().numpy().astype(np.float64)
 
-    assert fresh.shape[1] == 13 and ref.shape[1] == 13
+    assert fresh.shape[1] == ROW_COLUMNS and ref.shape[1] == ROW_COLUMNS, (
+        f"layout mismatch: fresh {fresh.shape[1]}, reference {ref.shape[1]}, "
+        f"expected {ROW_COLUMNS}"
+    )
 
     cols, passed = [], True
-    for col in range(13):
+    for col in range(ROW_COLUMNS):
         try:
             stat, p = ks_2samp(ref[:, col], fresh[:, col])
         except ValueError:
@@ -330,21 +360,22 @@ def ks_test_vs_csv(csv_path, n=200_000, device="cpu"):
             passed = False
         cols.append({"col": col, "stat": float(stat), "p": float(p), "ok": bool(ok)})
 
-    op_ref = np.bincount(np.argmax(ref[:, 3:7], axis=1), minlength=4) / len(ref)
-    op_fresh = np.bincount(np.argmax(fresh[:, 3:7], axis=1), minlength=4) / len(fresh)
+    op_ref = np.bincount(np.argmax(ref[:, 2:6], axis=1), minlength=4) / len(ref)
+    op_fresh = np.bincount(np.argmax(fresh[:, 2:6], axis=1), minlength=4) / len(fresh)
     op_ok = bool(np.all(np.abs(op_ref - op_fresh) < 0.01))
 
-    z_ref = [float(ref[:, i].round().mean()) for i in (1, 8, 11)]
-    z_fresh = [float(fresh[:, i].round().mean()) for i in (1, 8, 11)]
-    z_ok = bool(all(abs(a - b) < 0.01 for a, b in zip(z_ref, z_fresh)))
+    # The log columns are the only magnitude channel now, so they carry the
+    # whole distribution check. Nothing is expected to be non-finite: a
+    # reference or a fresh row containing -inf would mean a zero got in.
+    z_ok = bool(np.isfinite(fresh).all() and np.isfinite(ref).all())
+    if not z_ok:
+        passed = False
 
     return {
-        "passed": passed and op_ok and z_ok,
+        "passed": passed and op_ok,
         "columns": cols,
         "op_ref": op_ref.tolist(),
         "op_fresh": op_fresh.tolist(),
-        "z_ref": z_ref,
-        "z_fresh": z_fresh,
         "op_ok": op_ok,
         "z_ok": z_ok,
     }

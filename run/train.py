@@ -39,9 +39,9 @@ ETA_MIN = 1e-5
 WARMUP_STEPS = 500
 
 # Number of columns in a freshly generated row.
-INPUT_SIZE = 2 * tokenizer.TOKENS_PER_NUMBER + tokenizer.NUM_OPERATORS  # 10
-OUTPUT_SIZE = tokenizer.TOKENS_PER_NUMBER  # 3
-ROW_COLUMNS = INPUT_SIZE + OUTPUT_SIZE  # 13
+INPUT_SIZE = 2 * tokenizer.TOKENS_PER_NUMBER + tokenizer.NUM_OPERATORS  # 8
+OUTPUT_SIZE = tokenizer.TOKENS_PER_NUMBER  # 2
+ROW_COLUMNS = INPUT_SIZE + OUTPUT_SIZE  # 10
 
 # Everything the script reads or writes is anchored at the repo root so it
 # behaves identically no matter which directory it is invoked from. Bulk data
@@ -235,16 +235,22 @@ def evaluate_split(model, dataset, stats, device, batch_size=8192):
             standardized = helpers.standardize_inputs(inputs, stats).to(device)
             raw = model(standardized).cpu().double()
             log10_value = torch.clamp(
-                raw[:, 2] * stats["sigma_out"] + stats["mu_out"],
-                -helpers.LOG_CLIP,
+                raw[:, 1] * stats["sigma_out"] + stats["mu_out"],
+                helpers.LOG10_MIN,
                 helpers.LOG_CLIP,
             )
             sign = torch.where(raw[:, 0].round() == 1, 1.0, -1.0)
-            zero = raw[:, 1].round() == 1
             value = sign * torch.pow(10.0, log10_value)
             signs.append(sign)
             logs.append(log10_value)
-            values.append(torch.where(zero, torch.zeros_like(value), value))
+            # Zero is not a class any more: a log at the floor IS the model
+            # predicting zero, so it decodes to exactly zero and no separate
+            # flag decides it.
+            values.append(
+                torch.where(
+                    log10_value <= helpers.LOG10_MIN, torch.zeros_like(value), value
+                )
+            )
 
     inputs = dataset.inputs.double()
     targets = dataset.outputs.double()
@@ -263,11 +269,12 @@ def _exact_results(inputs):
     op_block = tokenizer.NUM_OPERATORS
 
     def number(block):
-        zero = block[:, 1].round() == 1
         sign = torch.where(block[:, 0].round() == 1, 1.0, -1.0)
-        magnitude = torch.pow(10.0, block[:, 2])
+        magnitude = torch.pow(10.0, block[:, 1])
         value = sign * magnitude
-        return torch.where(zero, torch.zeros_like(value), value)
+        return torch.where(
+            block[:, 1] <= helpers.LOG10_MIN, torch.zeros_like(value), value
+        )
 
     a = number(inputs[:, :num_block])
     b = number(inputs[:, num_block + op_block : num_block + op_block + num_block])
@@ -282,11 +289,13 @@ def _exact_results(inputs):
 
 
 def compute_metrics(inputs, target_tokens, values, signs, logs, tolerance=5e-2):
-    """within5 and friends, in float64, on the 3-token encoding.
+    """within5 and friends, in float64, on the 2-token encoding.
 
     Definition: relative error |pred - true| / |true| against truth
-    recomputed in float64 from the DECODED (float32-rounded) inputs, with rows
-    whose true result is exactly zero excluded from the denominator.
+    recomputed in float64 from the DECODED (float32-rounded) inputs. Rows whose
+    true result is exactly zero are dropped, because a relative error against
+    zero has no denominator; nothing is dropped in practice, since the
+    generator rejects zero results and they cannot be encoded.
     """
     exact = _exact_results(inputs)
     nonzero = exact != 0
@@ -309,9 +318,13 @@ def compute_metrics(inputs, target_tokens, values, signs, logs, tolerance=5e-2):
         "p90": float(torch.quantile(relative, 0.90)) if relative.numel() else 0.0,
         "p99": float(torch.quantile(relative, 0.99)) if relative.numel() else 0.0,
         "quantization_max": float(quantization.max()) if quantization.numel() else 0.0,
-        # dataset_gen rejects results with |r| <= 1e-18, so no target is zero.
+        # No reference row has a zero result: dataset_gen rejects |r| <= 1e-18,
+        # and a zero could not be encoded anyway.
         "zeros_target": 0,
-        "zero_hits": int((signs == 0).sum()),
+        # The model can still say "zero" by driving its log head to the floor.
+        # That is a guaranteed miss: zero is not in the domain, so it counts
+        # against the score like any other wrong magnitude.
+        "zero_hits": int((logs[nonzero] <= helpers.LOG10_MIN).sum()),
         "sign_accuracy": float(
             (signs[nonzero].round() == target_signs[nonzero]).double().mean()
         )
@@ -345,19 +358,20 @@ def compute_metrics(inputs, target_tokens, values, signs, logs, tolerance=5e-2):
 
 
 def _decode_targets(targets):
-    """[sign, is_zero, log10|value|] token rows -> float64 physical values."""
-    zero = targets[:, 1].round() == 1
+    """[sign, log10|value|] token rows -> float64 physical values."""
     sign = torch.where(targets[:, 0].round() == 1, 1.0, -1.0)
-    value = sign * torch.pow(10.0, targets[:, 2])
-    return torch.where(zero, torch.zeros_like(value), value)
+    value = sign * torch.pow(10.0, targets[:, 1])
+    return torch.where(
+        targets[:, 1] <= helpers.LOG10_MIN, torch.zeros_like(value), value
+    )
 
 
 def _regress_coefficients(inputs, logs, nonzero):
     """log_pred ~ intercept + a*log|A| + b*log|B|, one fit per operator."""
     num_block = tokenizer.TOKENS_PER_NUMBER
     op_block = tokenizer.NUM_OPERATORS
-    log_a = inputs[:, 2]
-    log_b = inputs[:, num_block + op_block + 2]
+    log_a = inputs[:, 1]
+    log_b = inputs[:, num_block + op_block + 1]
     op_index = torch.argmax(inputs[:, num_block : num_block + op_block], dim=1)
 
     out = {}
@@ -428,54 +442,69 @@ def selftest():
             failures.append(name)
 
     print("tokenizer")
-    check("zero tokenises to [sign 1, is_zero 1, log 0]",
-          tokenizer.tokenize_num(0) == [1, 1, 0.0])
+    check(
+        "zero tokenises to [sign 1, log -inf]",
+        tokenizer.tokenize_num(0.0)[0] == 1
+        and numpy.isneginf(tokenizer.tokenize_num(0.0)[1]),
+        f"got {tokenizer.tokenize_num(0.0)}",
+    )
+    check(
+        "zero is not representable",
+        tokenizer.detokenize_num([1, float("-inf")]) == 0.0,
+    )
+    check(
+        "below the log floor decodes to zero",
+        tokenizer.detokenize_num([0, tokenizer.LOG10_MIN - 1.0]) == 0.0,
+    )
     check("positive sign is 1", tokenizer.tokenize_num(5678)[0] == 1)
     check("negative sign is 0", tokenizer.tokenize_num(-5678)[0] == 0)
-    check("nonzero flag is 0", tokenizer.tokenize_num(5678)[1] == 0)
-    check("TOKENS_PER_NUMBER is 3", tokenizer.TOKENS_PER_NUMBER == 3)
-    for value in (0.0, 1.0, -1.0, 1e-5, -3.7e4, 1e18):
+    check("TOKENS_PER_NUMBER is 2", tokenizer.TOKENS_PER_NUMBER == 2)
+    for value in (1.0, -1.0, 1e-5, -3.7e4, 1e18):
         roundtrip = tokenizer.detokenize_num(tokenizer.tokenize_num(value))
         check(f"round trip {value:g}", numpy.isclose(roundtrip, value, rtol=1e-6))
 
     print("sizes")
-    check("input size 10", INPUT_SIZE == 10, f"got {INPUT_SIZE}")
-    check("output size 3", OUTPUT_SIZE == 3, f"got {OUTPUT_SIZE}")
-    check("row has 13 columns", ROW_COLUMNS == 13, f"got {ROW_COLUMNS}")
+    check("input size 8", INPUT_SIZE == 8, f"got {INPUT_SIZE}")
+    check("output size 2", OUTPUT_SIZE == 2, f"got {OUTPUT_SIZE}")
+    check("row has 10 columns", ROW_COLUMNS == 10, f"got {ROW_COLUMNS}")
 
     print("generated rows")
     sample_path = os.path.join(DATA_DIR, "_selftest_rows.csv")
     dataset_gen.create_dataset(sample_path, 2000)
     raw, columns = helpers.load_csv(sample_path)
-    check("row has 13 columns", columns == ROW_COLUMNS, f"got {columns}")
-    check("no zero results in sample", bool((raw[:, 11] != 1).all()))
+    check("row has 10 columns", columns == ROW_COLUMNS, f"got {columns}")
+    check("no zero results in sample", bool((raw[:, 9] > tokenizer.LOG10_MIN).all()))
+    check(
+        "every log neuron is finite",
+        bool(numpy.isfinite(raw).all()),
+    )
     check(
         "operator one-hot intact",
-        bool(set(numpy.argmax(raw[:, 3:7], axis=1)) <= {0, 1, 2, 3}),
+        bool(set(numpy.argmax(raw[:, 2:6], axis=1)) <= {0, 1, 2, 3}),
     )
     os.remove(sample_path)
 
-    print("reference CSVs load in the 3-token layout")
+    print("reference CSVs load in the 2-token layout")
     legacy = os.path.join(DATA_DIR, "test_fixed.csv")
     if os.path.exists(legacy):
         legacy_raw, legacy_columns = helpers.load_csv(legacy)
-        check("reference rows are 13 columns", legacy_columns == ROW_COLUMNS)
+        check("reference rows are 10 columns", legacy_columns == ROW_COLUMNS)
         check(
             "reference signs are 0/1",
-            bool(set(numpy.unique(legacy_raw[:, [0, 7, 10]])) <= {0.0, 1.0}),
+            bool(set(numpy.unique(legacy_raw[:, [0, 5, 8]])) <= {0.0, 1.0}),
         )
         check(
-            "reference is_zero flags are 0",
-            bool((legacy_raw[:, [1, 8, 11]] == 0).all()),
+            "reference logs are finite (no zero rows)",
+            bool(numpy.isfinite(legacy_raw).all()),
         )
     else:
         print(f"  [skip] {legacy} not present")
 
-    print("stats ignore zero rows")
+    print("stats over rows that are all finite")
     tiny = numpy.array(
         [
-            [1, 0, 2.0, 1, 0, 0, 0, 1, 0, 2.0, 1, 0, 3.0],
-            [1, 1, 0.0, 0, 1, 0, 0, 1, 0, 2.0, 1, 0, 3.0],
+            [1, 2.0, 1, 0, 0, 0, 1, 2.0, 1, 3.0],
+            [1, 4.0, 0, 1, 0, 0, 1, 2.0, 1, 3.0],
         ],
         dtype="float32",
     )
@@ -484,8 +513,8 @@ def selftest():
     stats = helpers.compute_stats(tiny_path, INPUT_SIZE, OUTPUT_SIZE)
     os.remove(tiny_path)
     check(
-        "zero row's log 0.0 excluded from mu_in",
-        numpy.isclose(stats["mu_in"], 2.0, atol=1e-6),
+        "mu_in is the mean of all four operand logs",
+        numpy.isclose(stats["mu_in"], 2.5, atol=1e-6),
         f"got {stats['mu_in']}",
     )
 
@@ -494,7 +523,7 @@ def selftest():
     inputs, targets = _oracle_rows(rows)
     values = _decode_targets(targets)
     signs = torch.where(targets[:, 0].round() == 1, 1.0, -1.0)
-    logs = targets[:, 2].double()
+    logs = targets[:, 1].double()
     metrics = compute_metrics(inputs, targets, values, signs, logs)
     check(
         "oracle within5 == 1.0",
@@ -507,40 +536,55 @@ def selftest():
         metrics["median"] < 1e-3,
         f"{metrics['median']:.2e}",
     )
+    check("oracle predicts no zeros", metrics["zero_hits"] == 0)
 
     print("metric catches a wrong answer")
     shifted = targets.clone()
-    shifted[:, 2] = shifted[:, 2] + 0.05  # ~12% error on every row
+    shifted[:, 1] = shifted[:, 1] + 0.05  # ~12% error on every row
     wrong = compute_metrics(
         inputs,
         targets,
         _decode_targets(shifted),
         torch.where(shifted[:, 0].round() == 1, 1.0, -1.0),
-        shifted[:, 2].double(),
+        shifted[:, 1].double(),
     )
     check(
         "within5 drops when predictions are off by 12%",
         wrong["within5"] < 0.05,
         f"got {wrong['within5']:.3f}",
     )
+    zeroed = targets.clone()
+    zeroed[:, 1] = helpers.LOG10_MIN  # the model saying "zero" on every row
+    zero_metrics = compute_metrics(
+        inputs,
+        targets,
+        _decode_targets(zeroed),
+        torch.where(zeroed[:, 0].round() == 1, 1.0, -1.0),
+        zeroed[:, 1].double(),
+    )
+    check(
+        "predicting zero on every row scores within5 == 0",
+        zero_metrics["within5"] == 0.0 and zero_metrics["zero_hits"] == rows,
+        f"within5={zero_metrics['within5']:.3f} zero_hits={zero_metrics['zero_hits']}",
+    )
 
-    print("decode flags are rounded, not scaled")
+    print("decode rounds the sign and floors the log")
     check(
         "tokens_from_vector rounds sign 0.6 to 1",
-        helpers.tokens_from_vector([0.6, 0.0, 3.0])[0] == 1.0,
+        helpers.tokens_from_vector([0.6, 3.0])[0] == 1.0,
     )
     check(
         "tokens_from_vector rounds sign 0.4 to 0",
-        helpers.tokens_from_vector([0.4, 0.0, 3.0])[0] == 0.0,
+        helpers.tokens_from_vector([0.4, 3.0])[0] == 0.0,
     )
     check(
-        "is_zero 1 decodes to exactly zero",
-        helpers.decode_number([0.0, 1.0, 5.0]) == 0.0,
+        "decode_number floors the log at LOG10_MIN",
+        helpers.tokens_from_vector([1.0, -100.0])[1] == helpers.LOG10_MIN,
     )
     check(
         "decode_number matches a manual decode",
-        numpy.isclose(helpers.decode_number([0.0, 0.0, 2.0]), -100.0, rtol=1e-12),
-        f"got {helpers.decode_number([0.0, 0.0, 2.0])}",
+        numpy.isclose(helpers.decode_number([0.0, 2.0]), -100.0, rtol=1e-12),
+        f"got {helpers.decode_number([0.0, 2.0])}",
     )
 
     print("LR schedule")
@@ -597,7 +641,7 @@ def save_checkpoint(model, stats, metrics, history, args, total_steps):
     them the saved weights are useless.
     """
     payload = {
-        "format_version": 3,  # 3 = [sign, is_zero, log10], 3 tokens per number
+        "format_version": 4,  # 4 = [sign, log10], 2 tokens per number, no zero
         "state_dict": model.state_dict(),
         "stats": stats,
         "config": {
@@ -605,7 +649,7 @@ def save_checkpoint(model, stats, metrics, history, args, total_steps):
             "input_size": INPUT_SIZE,
             "output_size": OUTPUT_SIZE,
             "tokens_per_number": tokenizer.TOKENS_PER_NUMBER,
-            "has_is_zero_neuron": True,
+            "log10_min": tokenizer.LOG10_MIN,
             "dataset_size": DATASET_SIZE,
             "testing_percentage": TESTING_PERCENTAGE,
             "epochs": args.epochs,
@@ -722,7 +766,8 @@ def main():
     random.seed(SEED)
 
     print(
-        f"[cfg] {'x'.join(map(str, HIDDEN_LAYERS))} (3 tokens/number)  "
+        f"[cfg] {'x'.join(map(str, HIDDEN_LAYERS))} "
+        f"({tokenizer.TOKENS_PER_NUMBER} tokens/number)  "
         f"dataset={DATASET_SIZE:,}  epochs={args.epochs}  "
         f"batch={BATCH_SIZE}  lr={LEARNING_RATE}  device={args.device}  "
         f"threads={args.threads}"

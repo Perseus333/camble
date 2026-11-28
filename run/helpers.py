@@ -5,30 +5,32 @@ import pandas
 import torch
 
 import tokenizer
+from tokenizer import LOG10_MIN
 
-# Sign neuron value with the largest |value|: 10**LOG_CLIP. Must stay above
-# every log10 a row can carry, so a positive sign never gets clamped to zero.
+# Log neuron value with the largest |value|: 10**LOG_CLIP. Must stay above
+# every log10 a row can carry, so a finite prediction is never clamped.
 LOG_CLIP = 30.0
 
 
 def tokens_from_vector(vector):
-    """Decodes a [sign, is_zero, log10|value|] triple.
+    """Decodes a [sign, log10|value|] pair.
 
-    Both flags are continuous heads on a classification task, so they are
-    ROUNDED to 0/1 rather than scaled: a head at 0.4 means "negative", and a
-    head at 0.6 means "positive". Scaling instead would silently shrink every
-    decoded magnitude by the sign head and show up as error the model did not
-    make. log10 is kept as a float and clamped to +-LOG_CLIP so decoding can
-    never produce inf.
+    The sign is a continuous head on a classification task, so it is ROUNDED
+    to 0/1 rather than scaled: a head at 0.4 means "negative", and a head at
+    0.6 means "positive". Scaling instead would silently shrink every decoded
+    magnitude by the sign head and show up as error the model did not make.
+    log10 is kept as a float and clamped to +-LOG_CLIP so decoding can never
+    produce inf. The bottom of that clamp is the repo's smallest domain
+    magnitude, and it is what makes zero unrepresentable: a model output at or
+    below it decodes to exactly zero, which every caller rejects.
     """
     sign_value = float(round(float(vector[0])))
-    is_zero = float(round(float(vector[1])))
-    log10_value = min(LOG_CLIP, max(-LOG_CLIP, float(vector[2])))
-    return [sign_value, is_zero, log10_value]
+    log10_value = min(LOG_CLIP, max(LOG10_MIN, float(vector[1])))
+    return [sign_value, log10_value]
 
 
 def decode_number(vector):
-    """[sign, is_zero, log10|value|] -> float, using the metric's rounding."""
+    """[sign, log10|value|] -> float, using the metric's rounding."""
     return tokenizer.detokenize_num(tokens_from_vector(vector))
 
 
@@ -67,23 +69,23 @@ def percentile(values, fraction):
 def standardize_inputs(inputs, stats):
     """Standardize the log neurons of an input batch.
 
-    With TOKENS_PER_NUMBER = 3 the layout is
-    [A.sign, A.zero, A.log, op0..op3, B.sign, B.zero, B.log], so the two log
-    columns are 2 and TOKENS_PER_NUMBER + NUM_OPERATORS + 2 = 9.
+    With TOKENS_PER_NUMBER = 2 the layout is
+    [A.sign, A.log, op0..op3, B.sign, B.log], so the two log columns are
+    1 and TOKENS_PER_NUMBER + NUM_OPERATORS + 1.
     """
     x = inputs.clone()
-    pos_1 = 2
-    pos_2 = tokenizer.TOKENS_PER_NUMBER + tokenizer.NUM_OPERATORS + 2
+    pos_1 = 1
+    pos_2 = tokenizer.TOKENS_PER_NUMBER + tokenizer.NUM_OPERATORS + 1
     x[..., pos_1] = (x[..., pos_1] - stats["mu_in"]) / stats["sigma_in"]
     x[..., pos_2] = (x[..., pos_2] - stats["mu_in"]) / stats["sigma_in"]
     return x
 
 
 def load_csv(path, nrows=None):
-    """Read a token CSV as float32 in the 3-token layout.
+    """Read a token CSV as float32 in the 2-token layout.
 
-    Returns (raw, n_columns). The layout is 13 columns:
-    [A(3), op(4), B(3), result(3)].
+    Returns (raw, n_columns). The layout is 10 columns:
+    [A(2), op(4), B(2), result(2)].
     """
     raw = pandas.read_csv(path, header=None, nrows=nrows).values.astype("float32")
     expected = 2 * tokenizer.TOKENS_PER_NUMBER + tokenizer.NUM_OPERATORS
@@ -91,25 +93,18 @@ def load_csv(path, nrows=None):
     if raw.shape[1] != expected:
         raise ValueError(
             f"{path}: expected {expected} columns "
-            f"([A(3), op(4), B(3), result(3)]), got {raw.shape[1]}"
+            f"([A(2), op(4), B(2), result(2)]), got {raw.shape[1]}"
         )
     return raw, raw.shape[1]
-
-
-def result_is_zero(raw, input_size):
-    """Boolean mask of rows whose stored result is exactly zero.
-
-    The result block is [sign, is_zero, log10] and starts at `input_size`, so
-    the flag is the column right after it.
-    """
-    return raw[:, input_size + 1] == 1
 
 
 def compute_stats(path, input_size, output_size, nrows=None):
     """Standardization stats for the log neurons, computed on training data only.
 
-    Zero rows are excluded: their log neuron is a placeholder, and it must not
-    pull the mean or inflate the std.
+    Every row is a finite nonzero row by construction, so there is nothing to
+    exclude. The check below is the guard that used to be the zero filter: if
+    a zero ever reached a CSV it would sit at log10 = -inf and would poison
+    the mean, so it fails loudly instead.
     """
     raw, n_columns = load_csv(path, nrows=nrows)
 
@@ -120,10 +115,11 @@ def compute_stats(path, input_size, output_size, nrows=None):
     second = raw[:, num_block + op_block : num_block + op_block + num_block]
     result = raw[:, input_size : input_size + output_size]
 
-    in_logs = numpy.concatenate(
-        [first[first[:, 1] != 1, 2], second[second[:, 1] != 1, 2]]
-    ).astype("float64")
-    out_logs = result[result[:, 1] != 1, 2].astype("float64")
+    in_logs = numpy.concatenate([first[:, 1], second[:, 1]]).astype("float64")
+    out_logs = result[:, 1].astype("float64")
+
+    if not numpy.isfinite(in_logs).all() or not numpy.isfinite(out_logs).all():
+        raise ValueError(f"{path}: non-finite log neuron — a zero slipped in")
 
     return {
         "mu_in": float(numpy.mean(in_logs)) if in_logs.size else 0.0,
@@ -165,12 +161,12 @@ class ArithmeticDataset(torch.utils.data.Dataset):
 def standardize_targets(targets, stats):
     """Standardize the log neuron of a target batch."""
     y = targets.clone()
-    y[..., 2] = (y[..., 2] - stats["mu_out"]) / stats["sigma_out"]
+    y[..., 1] = (y[..., 1] - stats["mu_out"]) / stats["sigma_out"]
     return y
 
 
 def unstandardize_output(outputs, stats):
     """Inverse of standardize_targets. Apply to a model output batch."""
     y = outputs.clone()
-    y[..., 2] = y[..., 2] * stats["sigma_out"] + stats["mu_out"]
+    y[..., 1] = y[..., 1] * stats["sigma_out"] + stats["mu_out"]
     return y

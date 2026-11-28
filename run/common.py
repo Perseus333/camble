@@ -156,6 +156,7 @@ def data_signature():
     payload = (
         f"{D.MAX_INPUT_EXPONENT}|{D.INPUT_SIZE}|{D.OUTPUT_SIZE}|"
         f"{D.MIN_ABS_RESULT}|{D.MAX_ABS_RESULT}|{D.CANCEL_LOG_KAPPA_MAX}|"
+        f"{D.TOKENS_PER_NUM}|"
         + "|".join(_file_fingerprint(p) for p in REFERENCE_FILES)
     )
     return hashlib.md5(payload.encode()).hexdigest()[:8]

@@ -16,7 +16,9 @@ Input rules (enforced, because the model only ever saw this domain):
     * both operands are plain real numbers (int/float/scientific notation)
     * each operand's magnitude must lie in [1e-5, 1e5]  -- the range the
       training generator samples from (dataset_gen.MAX_EXPONENT - 1 = 5)
-    * operands must be non-zero, and division by zero is refused
+    * nothing may be zero: not an operand, not a divisor, and not the result.
+      Zero has no token in the encoding, so there is no way to hand one to the
+      model or to print one back
     * the exact result must satisfy 1e-18 < |result| < 1e18, matching the
       filter the training generator applies when creating rows
 """
@@ -124,17 +126,19 @@ def validate(a, op_index, b):
     """Check the operands AND the result against the training domain.
 
     Everything the generator would never emit is rejected here, so the model is
-    never asked to extrapolate.
+    never asked to extrapolate. Zero is rejected at every point it could enter:
+    as an operand, as a divisor, or as the exact result. It has no token in the
+    encoding, so there is nothing the model could be asked to predict anyway.
     """
     a_abs, b_abs = abs(a), abs(b)
 
-    if a_abs == 0 or b_abs == 0:
-        raise InputError(
-            "operand is exactly zero — the training generator never produces "
-            "zero operands, so the model has never seen one"
-        )
-
     for name, value, magnitude in (("first", a, a_abs), ("second", b, b_abs)):
+        if magnitude == 0:
+            raise InputError(
+                f"{name} operand is exactly zero — zero has no token in the "
+                f"encoding (a number is [sign, log10|value|] and log10(0) is "
+                f"undefined), so the model cannot be asked for one"
+            )
         if not (INPUT_MIN_MAG <= magnitude <= INPUT_MAX_MAG):
             raise InputError(
                 f"{name} operand {value:g} is outside the trained input range "
@@ -146,18 +150,19 @@ def validate(a, op_index, b):
         raise InputError("division by zero")
 
     result = tokenizer.OPERATORS[op_index](a, b)
-    if result != 0 and not (RESULT_MIN_MAG < abs(result) < RESULT_MAX_MAG):
+    if result == 0:
+        # e.g. 5 - 5. The generator rejects |result| <= 1e-18, and with the
+        # is_zero token gone a zero result is not even encodable.
+        raise InputError(
+            "the true result is exactly zero — zero is not representable in "
+            "this encoding, and the generator rejects these rows, so the model "
+            "has never seen one"
+        )
+    if not (RESULT_MIN_MAG < abs(result) < RESULT_MAX_MAG):
         raise InputError(
             f"the true result {result:.6g} falls outside the range the "
             f"generator keeps ({RESULT_MIN_MAG:g} .. {RESULT_MAX_MAG:g}), "
             f"so the model was never trained on cases like this"
-        )
-    if result == 0:
-        # e.g. 5 - 5. Zero IS representable (is_zero flag = 1), but the
-        # generator rejects |result| <= 1e-18, so no training row ever had it.
-        raise InputError(
-            "the true result is exactly zero — the generator rejects these, "
-            "so the model has never seen one"
         )
     return result
 
@@ -172,7 +177,8 @@ def predict(model, stats, a, op_index, b, device="cpu"):
         elapsed = time.perf_counter() - t0
     raw = helpers.unstandardize_output(raw, stats)[0]
 
-    # [sign(0/1), is_zero(0/1), log10|value|].
+    # [sign(0/1), log10|value|]. The log is floored at LOG10_MIN, so a head at
+    # the floor decodes to zero — which is an error, not a class.
     predicted = tokenizer.detokenize_num(helpers.tokens_from_vector(raw.tolist()))
 
     true_value = tokenizer.OPERATORS[op_index](a, b)
@@ -269,7 +275,7 @@ def print_domain():
           f"log-uniform")
     print(f"    operators : +  -  *  /   (exactly one per expression)")
     print(f"    results   : {RESULT_MIN_MAG:g} < |result| < {RESULT_MAX_MAG:g}")
-    print("    zero      : never appears as an operand or result")
+    print("    zero      : not representable — no zero operand, no zero result")
     print("  Anything outside this is rejected rather than extrapolated.")
 
 
@@ -281,7 +287,6 @@ def demo(model, stats, device):
     print("  --- examples that get rejected ---")
     for text in ["1e7 + 1", "5 + 5", "0 * 3", "5 - 5", "2 + 3 * 4"]:
         run_expression(text, model, stats, device)
-
 
 def accuracy_check(model, stats, device):
     """Full, honest accuracy on the held-out reference CSV.

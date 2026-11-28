@@ -25,6 +25,9 @@ def create_entry():
         if operator_function is operator.truediv and second_number == 0:
             continue
         result = operator_function(first_number, second_number)
+        # 1e-18 < |result| < 1e18 rejects exact cancellations (5 - 5) as well
+        # as overflow, so no row ever carries a zero. Zero has no token: it
+        # would encode as log10 = -inf and is not part of the domain.
         if not (1e-18 < abs(result) < 1e18):
             continue
         break
