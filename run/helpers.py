@@ -1,0 +1,176 @@
+"""Decoding helpers shared by training and evaluation."""
+
+import numpy
+import pandas
+import torch
+
+import tokenizer
+
+# Sign neuron value with the largest |value|: 10**LOG_CLIP. Must stay above
+# every log10 a row can carry, so a positive sign never gets clamped to zero.
+LOG_CLIP = 30.0
+
+
+def tokens_from_vector(vector):
+    """Decodes a [sign, is_zero, log10|value|] triple.
+
+    Both flags are continuous heads on a classification task, so they are
+    ROUNDED to 0/1 rather than scaled: a head at 0.4 means "negative", and a
+    head at 0.6 means "positive". Scaling instead would silently shrink every
+    decoded magnitude by the sign head and show up as error the model did not
+    make. log10 is kept as a float and clamped to +-LOG_CLIP so decoding can
+    never produce inf.
+    """
+    sign_value = float(round(float(vector[0])))
+    is_zero = float(round(float(vector[1])))
+    log10_value = min(LOG_CLIP, max(-LOG_CLIP, float(vector[2])))
+    return [sign_value, is_zero, log10_value]
+
+
+def decode_number(vector):
+    """[sign, is_zero, log10|value|] -> float, using the metric's rounding."""
+    return tokenizer.detokenize_num(tokens_from_vector(vector))
+
+
+def split_input(input_vector):
+    tokens_per_number = tokenizer.TOKENS_PER_NUMBER
+
+    first_number_tokens = tokens_from_vector(input_vector[:tokens_per_number])
+
+    operator_start = tokens_per_number
+    operator_end = operator_start + tokenizer.NUM_OPERATORS
+    operator_tokens = input_vector[operator_start:operator_end]
+    operator_index = int(operator_tokens.argmax())
+
+    second_number_start = operator_end
+    second_number_end = second_number_start + tokens_per_number
+    second_number_slice = input_vector[second_number_start:second_number_end]
+    second_number_tokens = tokens_from_vector(second_number_slice)
+
+    return first_number_tokens, operator_index, second_number_tokens
+
+
+def exact_result(input_vector):
+    """The exact arithmetic answer for the inputs the model actually saw."""
+    first_tokens, operator_index, second_tokens = split_input(input_vector)
+    first_number = tokenizer.detokenize_num(first_tokens)
+    second_number = tokenizer.detokenize_num(second_tokens)
+    return tokenizer.OPERATORS[operator_index](first_number, second_number)
+
+
+def percentile(values, fraction):
+    ordered = sorted(values)
+    position = min(len(ordered) - 1, int(fraction * len(ordered)))
+    return ordered[position]
+
+
+def standardize_inputs(inputs, stats):
+    """Standardize the log neurons of an input batch.
+
+    With TOKENS_PER_NUMBER = 3 the layout is
+    [A.sign, A.zero, A.log, op0..op3, B.sign, B.zero, B.log], so the two log
+    columns are 2 and TOKENS_PER_NUMBER + NUM_OPERATORS + 2 = 9.
+    """
+    x = inputs.clone()
+    pos_1 = 2
+    pos_2 = tokenizer.TOKENS_PER_NUMBER + tokenizer.NUM_OPERATORS + 2
+    x[..., pos_1] = (x[..., pos_1] - stats["mu_in"]) / stats["sigma_in"]
+    x[..., pos_2] = (x[..., pos_2] - stats["mu_in"]) / stats["sigma_in"]
+    return x
+
+
+def load_csv(path, nrows=None):
+    """Read a token CSV as float32 in the 3-token layout.
+
+    Returns (raw, n_columns). The layout is 13 columns:
+    [A(3), op(4), B(3), result(3)].
+    """
+    raw = pandas.read_csv(path, header=None, nrows=nrows).values.astype("float32")
+    expected = 2 * tokenizer.TOKENS_PER_NUMBER + tokenizer.NUM_OPERATORS
+    expected += tokenizer.TOKENS_PER_NUMBER
+    if raw.shape[1] != expected:
+        raise ValueError(
+            f"{path}: expected {expected} columns "
+            f"([A(3), op(4), B(3), result(3)]), got {raw.shape[1]}"
+        )
+    return raw, raw.shape[1]
+
+
+def result_is_zero(raw, input_size):
+    """Boolean mask of rows whose stored result is exactly zero.
+
+    The result block is [sign, is_zero, log10] and starts at `input_size`, so
+    the flag is the column right after it.
+    """
+    return raw[:, input_size + 1] == 1
+
+
+def compute_stats(path, input_size, output_size, nrows=None):
+    """Standardization stats for the log neurons, computed on training data only.
+
+    Zero rows are excluded: their log neuron is a placeholder, and it must not
+    pull the mean or inflate the std.
+    """
+    raw, n_columns = load_csv(path, nrows=nrows)
+
+    num_block = tokenizer.TOKENS_PER_NUMBER
+    op_block = tokenizer.NUM_OPERATORS
+
+    first = raw[:, :num_block]
+    second = raw[:, num_block + op_block : num_block + op_block + num_block]
+    result = raw[:, input_size : input_size + output_size]
+
+    in_logs = numpy.concatenate(
+        [first[first[:, 1] != 1, 2], second[second[:, 1] != 1, 2]]
+    ).astype("float64")
+    out_logs = result[result[:, 1] != 1, 2].astype("float64")
+
+    return {
+        "mu_in": float(numpy.mean(in_logs)) if in_logs.size else 0.0,
+        "sigma_in": float(numpy.std(in_logs)) if in_logs.size else 1.0,
+        "mu_out": float(numpy.mean(out_logs)) if out_logs.size else 0.0,
+        "sigma_out": float(numpy.std(out_logs)) if out_logs.size else 1.0,
+        "columns": int(n_columns),
+    }
+
+
+class ArithmeticDataset(torch.utils.data.Dataset):
+    """Token rows -> (input vector, target vector), standardizing on the fly.
+
+    Standardization happens here rather than in the training loop so that the
+    cost rides on the DataLoader workers instead of the training thread.
+    """
+
+    def __init__(self, path, input_size, output_size, stats=None, nrows=None):
+        raw, n_columns = load_csv(path, nrows=nrows)
+        self.inputs = torch.from_numpy(raw[:, :input_size].copy())
+        self.outputs = torch.from_numpy(
+            raw[:, input_size : input_size + output_size].copy()
+        )
+        self.stats = stats
+        self.n_columns = n_columns
+
+    def __len__(self):
+        return len(self.inputs)
+
+    def __getitem__(self, index):
+        x = self.inputs[index]
+        y = self.outputs[index]
+        if self.stats is not None:
+            x = standardize_inputs(x, self.stats)
+            y = standardize_targets(y, self.stats)
+        return x, y
+
+
+def standardize_targets(targets, stats):
+    """Standardize the log neuron of a target batch."""
+    y = targets.clone()
+    y[..., 2] = (y[..., 2] - stats["mu_out"]) / stats["sigma_out"]
+    return y
+
+
+def unstandardize_output(outputs, stats):
+    """Inverse of standardize_targets. Apply to a model output batch."""
+    y = outputs.clone()
+    y[..., 2] = y[..., 2] * stats["sigma_out"] + stats["mu_out"]
+    return y

@@ -1,15 +1,14 @@
-# Training data
-*.csv
-*.jsonl
-!sweep_results.csv
+# Bulk data and caches. Regenerable; safe to delete.
+data/
 
-# Analysis
-analysis
-
-# Python stuff
+# Python
+__pycache__/
+*.pyc
 .venv/
-__pycache__
 
+# Model checkpoints outside results/ (results/ is tracked on purpose)
 *.pt
+!results/**/*.pt
 
-*.verify/
+# Scratch
+.cleanup_baseline/
